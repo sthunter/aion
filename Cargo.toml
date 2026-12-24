@@ -10,6 +10,7 @@ publish = false
 [workspace.dependencies]
 aion-engine = { path = "crates/engine" }
 clap = { version = "4.6", features = ["derive"] }
+rquickjs = { version = "0.15", features = ["loader", "disable-assertions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

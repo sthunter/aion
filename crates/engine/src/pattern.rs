@@ -1,0 +1,176 @@
+//! Sounds, patterns and the timed events of one pattern cycle.
+//!
+//! Live playback and export both work from these types, and both use
+//! [`merge`] for a hit's parameters and [`Event::synth_seed`] for its seed.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Steps are 16th notes.
+pub const STEPS_PER_BAR: u32 = 16;
+
+/// The swing setting that leaves the steps evenly spaced.
+pub const STRAIGHT_SWING: f64 = 50.0;
+
+/// Synth seeds are whole numbers below this. SuperCollider controls are 32-bit
+/// floats, which hold every whole number up to 2^24 exactly.
+pub const SYNTH_SEED_LIMIT: u32 = 1 << 24;
+
+pub type Params = BTreeMap<String, f64>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sound {
+    pub engine: Arc<str>,
+    pub params: Arc<Params>,
+    /// Seconds until release. `None` lets the sound ring until it ends.
+    pub duration: Option<f64>,
+    pub seed: i64,
+    /// Whether the synth seed changes with each pattern cycle.
+    pub vary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Track {
+    pub sound: Sound,
+    /// The steps as written, before repeating to fill the cycle: `None` is a
+    /// rest, and a hit holds its parameter overrides.
+    pub steps: Vec<Option<Arc<Params>>>,
+}
+
+/// The settings and tracks of a pattern, as written in the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Structure {
+    pub bpm: f64,
+    pub bars: u32,
+    /// How far into each pair of 16ths the second one starts, in percent:
+    /// 50 is straight, and 66 is close to triplets.
+    pub swing: f64,
+    pub seed: i64,
+    /// No track is empty or longer than the cycle.
+    pub tracks: Vec<Track>,
+}
+
+/// One evaluated pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub structure: Structure,
+    /// The hits of one cycle, sorted by time and then by track.
+    pub events: Vec<Event>,
+}
+
+/// One hit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    /// Seconds from the start of the cycle.
+    pub time: f64,
+    /// Index into the pattern's tracks.
+    pub track: usize,
+    /// 0-based step in the cycle.
+    pub step: u32,
+    pub engine: Arc<str>,
+    /// The sound's own parameters.
+    pub base: Arc<Params>,
+    /// The parameters set by this step. They win over `base`.
+    pub overrides: Arc<Params>,
+    pub duration: Option<f64>,
+    /// The seed before any change per cycle. Send [`Event::synth_seed`].
+    pub base_seed: u32,
+    pub vary: bool,
+}
+
+impl Pattern {
+    pub fn new(structure: Structure) -> Self {
+        let events = structure.events();
+        Self { structure, events }
+    }
+}
+
+impl Structure {
+    /// Steps in one cycle.
+    pub fn steps(&self) -> u32 {
+        self.bars * STEPS_PER_BAR
+    }
+
+    /// Length of one cycle in seconds.
+    pub fn cycle_seconds(&self) -> f64 {
+        self.seconds(f64::from(self.steps()))
+    }
+
+    fn seconds(&self, steps: f64) -> f64 {
+        steps * 15.0 / self.bpm
+    }
+
+    fn step_time(&self, step: u32) -> f64 {
+        let delay = if step % 2 == 1 {
+            (self.swing - STRAIGHT_SWING) / STRAIGHT_SWING
+        } else {
+            0.0
+        };
+        self.seconds(f64::from(step) + delay)
+    }
+
+    fn events(&self) -> Vec<Event> {
+        let mut events = Vec::new();
+        // Swing is under 100%, so a step never starts after the next one.
+        for step in 0..self.steps() {
+            for (index, track) in self.tracks.iter().enumerate() {
+                let written = track.steps.get(step as usize % track.steps.len().max(1));
+                let Some(Some(overrides)) = written else {
+                    continue;
+                };
+                let sound = &track.sound;
+                events.push(Event {
+                    time: self.step_time(step),
+                    track: index,
+                    step,
+                    engine: sound.engine.clone(),
+                    base: sound.params.clone(),
+                    overrides: overrides.clone(),
+                    duration: sound.duration,
+                    base_seed: base_seed(self.seed, sound.seed, index, step),
+                    vary: sound.vary,
+                });
+            }
+        }
+        events
+    }
+}
+
+impl Event {
+    /// The parameters to play this hit with.
+    pub fn params(&self) -> Params {
+        merge(&self.base, &self.overrides)
+    }
+
+    /// The seed to play this hit with in the given cycle, counted from 1.
+    pub fn synth_seed(&self, cycle: u64) -> u32 {
+        if !self.vary {
+            return self.base_seed;
+        }
+        let limit = u64::from(SYNTH_SEED_LIMIT);
+        ((u64::from(self.base_seed) + cycle % limit) % limit) as u32
+    }
+}
+
+/// `base` with `overrides` on top.
+pub fn merge(base: &Params, overrides: &Params) -> Params {
+    let mut merged = base.clone();
+    merged.extend(overrides.iter().map(|(name, value)| (name.clone(), *value)));
+    merged
+}
+
+/// Mixes everything that identifies a hit into a synth seed. Changing this
+/// changes the noise in every exported pattern.
+fn base_seed(pattern: i64, sound: i64, track: usize, step: u32) -> u32 {
+    let hash = [pattern as u64, sound as u64, track as u64, u64::from(step)]
+        .into_iter()
+        .fold(0, |hash, part| splitmix64(hash ^ part));
+    (hash % u64::from(SYNTH_SEED_LIMIT)) as u32
+}
+
+fn splitmix64(value: u64) -> u64 {
+    let mut z = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}

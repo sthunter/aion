@@ -1,0 +1,279 @@
+// The globals that library files use: sound, pattern and rng. The value of this
+// script is the function that reads a file's exports back out for Rust.
+(() => {
+  "use strict";
+
+  const STEPS_PER_BAR = 16;
+  const MAX_BARS = 256;
+  // Limits on what one file may hand to Rust, where the engine's memory limit
+  // does not apply.
+  const MAX_CYCLE_STEPS = 65536; // Summed over all tracks.
+  const MAX_SOUNDS = 10000;
+
+  // What each sound, track and pattern holds. Keeping it here rather than on
+  // the object means that only this script can make one.
+  const made = new WeakMap();
+
+  const make = (kind, data, methods) => {
+    const object = Object.freeze({ ...methods });
+    made.set(object, { kind, data });
+    return object;
+  };
+
+  const dataOf = (value, kind) => {
+    const entry = made.get(value);
+    return entry?.kind === kind ? entry.data : undefined;
+  };
+
+  const show = (value) => {
+    if (typeof value === "string") {
+      return JSON.stringify(value.length > 40 ? value.slice(0, 40) + "..." : value);
+    }
+    if (typeof value === "function") return "a function";
+    if (Array.isArray(value)) return "an array";
+    if (typeof value === "object" && value !== null) {
+      return made.has(value) ? `a ${made.get(value).kind}` : "an object";
+    }
+    return String(value);
+  };
+
+  const isPlainObject = (value) => {
+    if (typeof value !== "object" || value === null || made.has(value)) return false;
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+  };
+
+  // Returns [name, value] pairs.
+  const readParams = (params, where) => {
+    if (!isPlainObject(params)) {
+      throw new TypeError(`${where} must be an object of numbers, got ${show(params)}`);
+    }
+    const entries = Object.entries(params);
+    for (const [name, value] of entries) {
+      if (!Number.isFinite(value)) {
+        throw new TypeError(`${where}: ${name} must be a finite number, got ${show(value)}`);
+      }
+    }
+    return entries;
+  };
+
+  const readOptions = (options, where, known) => {
+    if (!isPlainObject(options)) {
+      throw new TypeError(`${where} must be an object, got ${show(options)}`);
+    }
+    for (const name of Object.keys(options)) {
+      if (!known.includes(name)) {
+        throw new TypeError(`${where}: unknown option ${name}; use ${known.join(", ")}`);
+      }
+    }
+    return options;
+  };
+
+  const readNumber = (value, where, min, max) => {
+    if (!Number.isFinite(value) || value < min || value > max) {
+      throw new TypeError(`${where} must be a number from ${min} to ${max}, got ${show(value)}`);
+    }
+    return value;
+  };
+
+  const readSeed = (value, where) => {
+    if (!Number.isSafeInteger(value)) {
+      throw new TypeError(`${where} must be a whole number, got ${show(value)}`);
+    }
+    return value;
+  };
+
+  const readStepString = (text) => {
+    const steps = [];
+    for (const [index, character] of [...text].entries()) {
+      if (character === "x") steps.push([]);
+      else if (character === ".") steps.push(null);
+      else if (character.trim() !== "") {
+        throw new SyntaxError(
+          `play(): unknown step character ${show(character)} at position ${index + 1}; ` +
+            `use "x" for a hit and "." for a rest`,
+        );
+      }
+    }
+    return steps;
+  };
+
+  const readStepArray = (array) => {
+    const steps = [];
+    for (let i = 0; i < array.length; i++) {
+      const step = array[i];
+      if (step !== null && !isPlainObject(step)) {
+        throw new TypeError(
+          `play(): step ${i + 1} must be null for a rest or an object of params for a hit, ` +
+            `got ${show(step)}`,
+        );
+      }
+      steps.push(step === null ? null : readParams(step, `play(): step ${i + 1}`));
+    }
+    return steps;
+  };
+
+  const sound = (engine, params = {}, options = {}) => {
+    if (typeof engine !== "string" || engine === "") {
+      throw new TypeError(`sound(): the engine must be a name, got ${show(engine)}`);
+    }
+    const entries = readParams(params, "sound(): params");
+    const { duration, seed = 0, vary = false } = readOptions(options, "sound(): options", [
+      "duration",
+      "seed",
+      "vary",
+    ]);
+    if (duration !== undefined && !(Number.isFinite(duration) && duration > 0)) {
+      throw new TypeError(
+        `sound(): duration must be a number of seconds above 0, got ${show(duration)}`,
+      );
+    }
+    readSeed(seed, "sound(): seed");
+    if (typeof vary !== "boolean") {
+      throw new TypeError(`sound(): vary must be true or false, got ${show(vary)}`);
+    }
+
+    const data = { engine, params: entries, duration, seed, vary };
+    const play = (written) => {
+      let steps;
+      if (typeof written === "string") steps = readStepString(written);
+      else if (Array.isArray(written)) steps = readStepArray(written);
+      else {
+        throw new TypeError(`play(): steps must be a string or an array, got ${show(written)}`);
+      }
+      if (steps.length === 0) throw new RangeError("play(): there are no steps");
+      return make("track", { sound: data, steps });
+    };
+    return make("sound", data, { play });
+  };
+
+  const pattern = (options, tracks) => {
+    const {
+      bpm,
+      bars = 1,
+      swing = 50,
+      seed = 0,
+    } = readOptions(options, "pattern(): options", ["bpm", "bars", "swing", "seed"]);
+    readNumber(bpm, "pattern(): bpm", 1, 1000);
+    if (!Number.isInteger(bars) || bars < 1 || bars > MAX_BARS) {
+      throw new TypeError(
+        `pattern(): bars must be a whole number from 1 to ${MAX_BARS}, got ${show(bars)}`,
+      );
+    }
+    readNumber(swing, "pattern(): swing", 50, 80);
+    readSeed(seed, "pattern(): seed");
+
+    if (!Array.isArray(tracks)) {
+      throw new TypeError(`pattern(): tracks must be an array, got ${show(tracks)}`);
+    }
+    const length = bars * STEPS_PER_BAR;
+    if (tracks.length * length > MAX_CYCLE_STEPS) {
+      throw new RangeError(
+        `pattern(): too large; bars * ${STEPS_PER_BAR} * tracks can be at most ${MAX_CYCLE_STEPS}`,
+      );
+    }
+    const read = [];
+    for (let i = 0; i < tracks.length; i++) {
+      const track = dataOf(tracks[i], "track");
+      if (track === undefined) {
+        throw new TypeError(
+          `pattern(): track ${i + 1} must be the result of .play(steps) on a sound, ` +
+            `got ${show(tracks[i])}`,
+        );
+      }
+      if (track.steps.length > length) {
+        const needed = Math.ceil(track.steps.length / STEPS_PER_BAR);
+        throw new RangeError(
+          `pattern(): track ${i + 1} has ${track.steps.length} steps but the pattern has ` +
+            `${length}; set bars to ${needed} or shorten the track`,
+        );
+      }
+      read.push(track);
+    }
+    return make("pattern", { bpm, bars, swing, seed, tracks: read });
+  };
+
+  // The sfc32 generator. Returns a function giving numbers from 0 up to 1.
+  const generator = (seed) => {
+    let a = seed | 0;
+    let b = Math.floor(seed / 2 ** 32) | 0;
+    let c = 0x9e3779b9 | 0;
+    let counter = 1;
+    const next = () => {
+      const result = (((a + b) | 0) + counter) | 0;
+      counter = (counter + 1) | 0;
+      a = b ^ (b >>> 9);
+      b = (c + (c << 3)) | 0;
+      c = (c << 21) | (c >>> 11);
+      c = (c + result) | 0;
+      return result >>> 0;
+    };
+    // Similar seeds start out with similar numbers.
+    for (let i = 0; i < 16; i++) next();
+    return () => ((next() >>> 5) * 2 ** 26 + (next() >>> 6)) / 2 ** 53;
+  };
+
+  const rng = (seed) => generator(readSeed(seed, "rng(): seed"));
+
+  for (const [name, value] of Object.entries({ sound, pattern, rng })) {
+    Object.defineProperty(globalThis, name, { value });
+  }
+  Math.random = generator(0);
+
+  // Nothing in the stack of these errors points at the file, so they name the
+  // export instead.
+  const badExport = (name, message) =>
+    Object.assign(new TypeError(message), { exportName: name });
+
+  return (exports) => {
+    const sounds = [];
+    const batches = [];
+    let count = 0;
+    const add = (name, value) => {
+      const data = dataOf(value, "sound");
+      if (data !== undefined && ++count > MAX_SOUNDS) {
+        throw badExport(name, `a file can export at most ${MAX_SOUNDS} sounds`);
+      }
+      return data;
+    };
+
+    for (const name of Object.keys(exports)) {
+      const value = exports[name];
+      if (name === "default") continue;
+      const isBatch = Array.isArray(value);
+      const data = add(name, value);
+      if (!isBatch && data === undefined) continue;
+      if (!/^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(name)) {
+        throw badExport(name, `the export name ${show(name)} can't be used to name a sound`);
+      }
+      if (!isBatch) {
+        sounds.push({ name, sound: data });
+        continue;
+      }
+      const batch = [];
+      for (let i = 0; i < value.length; i++) {
+        const entry = add(name, value[i]);
+        if (entry === undefined) {
+          throw badExport(
+            name,
+            `${name}[${i}] is ${show(value[i])}, but an exported array can only hold sounds`,
+          );
+        }
+        batch.push({ name: `${name}-${i + 1}`, sound: entry });
+      }
+      batches.push({ name, sounds: batch });
+    }
+
+    let main;
+    if (Object.hasOwn(exports, "default")) {
+      main = dataOf(exports.default, "pattern");
+      if (main === undefined) {
+        throw badExport(
+          "default",
+          `the default export must be a pattern, got ${show(exports.default)}`,
+        );
+      }
+    }
+    return { sounds, batches, pattern: main };
+  };
+})();
