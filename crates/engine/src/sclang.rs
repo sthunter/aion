@@ -80,7 +80,7 @@ pub(crate) struct Description {
 pub(crate) struct Control {
     pub name: String,
     pub channels: u32,
-    pub default: Option<f64>,
+    pub default: Number,
     pub spec: Option<GivenSpec>,
 }
 
@@ -94,10 +94,28 @@ pub(crate) enum GivenSpec {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct SpecFields {
-    pub min: Option<f64>,
-    pub max: Option<f64>,
-    pub warp: Option<crate::engines::Warp>,
+    pub min: Number,
+    pub max: Number,
+    pub warp: crate::engines::Warp,
     pub units: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Number {
+    Finite(f64),
+    /// How SuperCollider shows an infinite number, or something that is not a
+    /// number.
+    Other(String),
+}
+
+impl std::fmt::Display for Number {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Number::Finite(number) => number.fmt(f),
+            Number::Other(text) => text.fmt(f),
+        }
+    }
 }
 
 /// A UGen that writes to a bus.

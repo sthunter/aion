@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::diagnostic::Diagnostic;
 use crate::report::Error;
 use crate::sclang::{
-    COMPILE, Control, Description, GivenSpec, Limits, Lost, Reply, SpecFields, Worker,
+    COMPILE, Control, Description, GivenSpec, Limits, Lost, Number, Reply, SpecFields, Worker,
 };
 use crate::supercollider::Installation;
 use cache::Cache;
@@ -381,14 +381,17 @@ fn check_control(control: &Control) -> Result<ParamSpec, String> {
             control.channels
         ));
     }
-    let Some(default) = control.default else {
-        return Err(format!("the default of control {name:?} is not a number"));
+    let Number::Finite(default) = control.default else {
+        return Err(format!(
+            "the default of control {name:?} is {}, but it must be a finite number",
+            control.default
+        ));
     };
     let spec = match &control.spec {
         Some(GivenSpec::Valid(SpecFields {
-            min: Some(min),
-            max: Some(max),
-            warp: Some(warp),
+            min: Number::Finite(min),
+            max: Number::Finite(max),
+            warp,
             units,
         })) => ParamSpec {
             min: *min,
@@ -411,7 +414,29 @@ fn check_control(control: &Control) -> Result<ParamSpec, String> {
                  metadata: (specs: ({name}: [0, 1, \\lin, 0, {default}]))"
             ));
         }
-        Some(_) => {
+        Some(GivenSpec::Valid(SpecFields {
+            min,
+            max,
+            warp,
+            units,
+        })) => {
+            // Keeps the end that is fine.
+            let end = |number: &Number, name: &str| match number {
+                Number::Finite(number) => number.to_string(),
+                Number::Other(_) => name.to_owned(),
+            };
+            let warp = match warp {
+                Warp::Named(warp) => format!("\\{warp}"),
+                Warp::Curve(curve) => curve.to_string(),
+            };
+            return Err(format!(
+                "the spec of control {name:?} goes from {min} to {max}, but both ends must be \
+                 finite numbers; write it as [{}, {}, {warp}, 0, {default}, {units:?}]",
+                end(min, "min"),
+                end(max, "max"),
+            ));
+        }
+        Some(GivenSpec::Invalid(_)) => {
             return Err(format!(
                 "the spec of control {name:?} is not valid; write it as \
                  [min, max, warp, step, default, units]"

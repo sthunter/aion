@@ -12,10 +12,11 @@
 			{ char.asString }
 		}, Array).join ++ "\""
 	};
-	// JSON has no infinity, and anything else here is not a number.
+	// JSON has no infinity, so that and anything else that is not a finite
+	// number is sent as text.
 	var number = { |value|
 		if (value.isNumber and: { value.isKindOf(Complex).not } and: { value.isNaN.not }
-			and: { value.abs < inf }) { value.asFloat.asCompileString } { "null" }
+			and: { value.abs < inf }) { value.asFloat.asCompileString } { quote.(value) }
 	};
 	var object = { |pairs|
 		"{" ++ pairs.clump(2).collect { |pair| quote.(pair[0]) ++ ":" ++ pair[1] }.join(",") ++ "}"
@@ -140,6 +141,11 @@
 
 	var knownSpecs = Spec.specs.copy;
 	var interpreter = thisProcess.interpreter;
+	// The variables a to z. sclang sets some when it starts, such as s.
+	var variables = (97..122).collect { |code| code.asAscii.asSymbol };
+	var values = variables.collect { |name| interpreter.perform(name) };
+	var server = Server.default;
+	var options = server.options.copy;
 	var executingPath = thisProcess.nowExecutingPath;
 	var reply = try {
 		var function = interpreter.compileFile(path);
@@ -165,9 +171,13 @@
 		}
 	} { |error| describeError.(error) };
 
-	// Leave nothing behind that could change how the next engine compiles.
+	// Put back what the engine could have changed, so that the next one
+	// compiles as it would in a new sclang.
 	thisProcess.nowExecutingPath = executingPath;
-	interpreter.clearAll;
+	// Before the variables, because it also sets s.
+	Server.default = server;
+	server.options = options;
+	variables.do { |name, index| interpreter.perform(name.asSetter, values[index]) };
 	Spec.specs = knownSpecs;
 	TempoClock.all.do { |clock| clock.clear };
 	SystemClock.clear;

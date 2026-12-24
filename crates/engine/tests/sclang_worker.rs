@@ -235,6 +235,106 @@ fn engines_do_not_affect_each_other() {
     );
 }
 
+/// `sclang` sets `s` to the default server when it starts.
+const USES_S: &str = "var sig, buffers = s.options.numBuffers;\n\
+    if (s != Server.default or: { buffers < 1000 }) { Error(\"changed\").throw };";
+
+#[test]
+fn an_engine_can_use_the_startup_variables_after_another_engine() {
+    let changes = "s.options.numBuffers = 5; Server.default = Server.internal; s = 1;";
+    let a = broken("\\noise", "\\a");
+    let dir = library(&[
+        // Both change the variables, and the second one fails.
+        ("engines/a.scd", &format!("{changes}\n{a}")),
+        ("engines/b.scd", "s = nil; nil.nope"),
+        (
+            "engines/c.scd",
+            &broken("var sig;", USES_S).replace("\\noise", "\\c"),
+        ),
+        (
+            "engines/d.scd",
+            &broken("var sig;", USES_S).replace("\\noise", "\\d"),
+        ),
+    ]);
+    let mut compiler = compiler(dir.path());
+    let build = compiler.build().unwrap();
+    assert_eq!(build.diagnostics.len(), 1, "{:?}", build.diagnostics);
+    assert_eq!(
+        statuses(&build),
+        [
+            ("a", Status::Compiled),
+            ("b", Status::Failed),
+            ("c", Status::Compiled),
+            ("d", Status::Compiled),
+        ]
+    );
+}
+
+#[test]
+fn a_kept_compiler_compiles_the_same_engine_after_each_change() {
+    let source = broken("var sig;", USES_S);
+    let dir = library(&[("engines/noise.scd", &source)]);
+    let mut kept = compiler(dir.path());
+    kept.build().unwrap();
+    let pid = kept.sclang_pid();
+    for tone in [900, 1000, 1100] {
+        let changed = source.replace("tone = 800", &format!("tone = {tone}"));
+        write(dir.path(), "engines/noise.scd", &changed);
+        let build = kept.build().unwrap();
+        assert_eq!(build.diagnostics, []);
+        assert_eq!(statuses(&build), [("noise", Status::Compiled)]);
+        let specs = build.engines[0].specs.as_ref().unwrap();
+        assert_eq!(specs["tone"].default, f64::from(tone));
+        assert_eq!(kept.sclang_pid(), pid);
+
+        // The same as from an sclang that has compiled nothing else.
+        let fresh = library(&[("engines/noise.scd", &changed)]);
+        compiler(fresh.path()).build().unwrap();
+        let synthdef = |root: &Path| fs::read(root.join(".cache/noise.scsyndef")).unwrap();
+        assert!(synthdef(dir.path()) == synthdef(fresh.path()));
+    }
+}
+
+#[test]
+fn a_spec_without_finite_ends_is_reported_as_such() {
+    for (spec, expected) in [
+        (
+            "\\db",
+            r#"goes from -inf to 0, but both ends must be finite numbers; write it as [min, 0, \db, 0, 800, "dB"]"#,
+        ),
+        (
+            "[20, inf, -4]",
+            r#"goes from 20 to inf, but both ends must be finite numbers; write it as [20, max, -4, 0, 800, ""]"#,
+        ),
+        (
+            "[\\low, 1000]",
+            r#"goes from low to 1000, but both ends must be finite numbers; write it as [min, 1000, \lin, 0, 800, ""]"#,
+        ),
+    ] {
+        assert_problem(
+            &broken("tone: \\freq", &format!("tone: {spec}")),
+            Some(3),
+            &format!("the spec of control \"tone\" {expected}"),
+        );
+    }
+    // `amp` can go without a spec, but one that it has is held to the same.
+    assert_problem(
+        &broken("tone: \\freq", "tone: \\freq, amp: \\db"),
+        Some(3),
+        "the spec of control \"amp\" goes from -inf to 0",
+    );
+    assert_problem(
+        &broken("tone: \\freq", "tone: 3"),
+        Some(3),
+        "the spec of control \"tone\" is not valid; write it as",
+    );
+    assert_problem(
+        &broken("\\drive.kr(0.3,", "\\drive.kr(inf,"),
+        Some(3),
+        "the default of control \"drive\" is inf, but it must be a finite number",
+    );
+}
+
 #[test]
 fn a_syntax_error_reports_its_line_and_keeps_the_cache() {
     let dir = library(&[("engines/noise.scd", NOISE)]);
