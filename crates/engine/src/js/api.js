@@ -5,8 +5,7 @@
 
   const STEPS_PER_BAR = 16;
   const MAX_BARS = 256;
-  // Limits on what one file may hand to Rust, where the engine's memory limit
-  // does not apply.
+  // Keep names and events to a sensible number. Rust limits their size.
   const MAX_CYCLE_STEPS = 65536; // Summed over all tracks.
   const MAX_SOUNDS = 10000;
 
@@ -113,6 +112,9 @@
     return steps;
   };
 
+  // Lets Rust copy a sound once, however often it is used.
+  let soundCount = 0;
+
   const sound = (engine, params = {}, options = {}) => {
     if (typeof engine !== "string" || engine === "") {
       throw new TypeError(`sound(): the engine must be a name, got ${show(engine)}`);
@@ -133,7 +135,7 @@
       throw new TypeError(`sound(): vary must be true or false, got ${show(vary)}`);
     }
 
-    const data = { engine, params: entries, duration, seed, vary };
+    const data = { id: soundCount++, engine, params: entries, duration, seed, vary };
     const play = (written) => {
       let steps;
       if (typeof written === "string") steps = readStepString(written);

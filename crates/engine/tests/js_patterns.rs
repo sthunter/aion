@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aion_engine::diagnostic::Severity;
@@ -593,6 +594,189 @@ fn a_call_over_several_lines_is_reported_where_it_starts() {
     );
     // Called by another name.
     assert_problem("const s = sound\n\ns(1)", 3, "engine must be");
+}
+
+#[test]
+fn a_correct_line_is_not_replaced_by_another_call() {
+    assert_problem(
+        "const kick = sound('kick'); kick.play('q')",
+        1,
+        "unknown step",
+    );
+    // Each file has a valid call to the same function earlier on.
+    let first = "const kick = sound('kick', { decay: 0.4 });\n\n";
+    for (rest, line, expected) in [
+        ("['snare', 'hat'].map(sound)", 3, "got 0"),
+        ("const s = sound\ns(1)", 4, "engine must be"),
+        (
+            "const s = sound\ns(\n  'a',\n  { b: [].c },\n)",
+            4,
+            "b must be",
+        ),
+        ("const s = sound\nkick.play('x', s(1))", 4, "engine must be"),
+        (
+            "pattern({ bpm: 99 }, [\n  kick['play']('q'),\n])",
+            4,
+            "unknown step",
+        ),
+        (
+            "pattern({ bpm: 99 }, [\n  sound(\n    'a',\n    {},\n  ).play('q'),\n])",
+            7,
+            "unknown step",
+        ),
+        ("sound.call(null, 1)", 3, "engine must be"),
+        ("sound(...[1])", 3, "engine must be"),
+        ("kick.play?.(\n  'q'\n)", 3, "unknown step"),
+        ("kick['play'](\n  'q'\n)", 3, "unknown step"),
+        ("sound('a').play('x'); sound(\n  1)", 3, "engine must be"),
+        (
+            "kick.play('x'); kick\n  .play(\n  'é', 'q')",
+            4,
+            "unknown step",
+        ),
+        ("const é = 'é'; [é, sound(\n  kick)]", 3, "got a sound"),
+    ] {
+        assert_problem(&format!("{first}{rest}"), line, expected);
+    }
+}
+
+#[test]
+fn calling_something_that_is_not_a_function_reports_where_the_call_starts() {
+    assert_problem(
+        "const kick = sound('kick')\nkick.ply(\n  'x...',\n)",
+        2,
+        "not a function",
+    );
+}
+
+#[test]
+fn comments_strings_and_local_variables_are_not_mistaken_for_the_line() {
+    assert_problem(
+        "const k = sound('k')\nk.play(\n  // same as play(\"x...\")\n  /* play( */ 'q', 'play(', `play(${1}`,\n)",
+        2,
+        "unknown step",
+    );
+    let make = "const make = () => {\n  const kicks = [sound('a')]\n  return kicks\n}\n";
+    let lib = "export const kicks = [3]";
+    for (export, line) in [
+        ("export const kicks = [...make(), 3]", 5),
+        ("/*\nexport const kicks = 1\n*/ export const kicks = [3]", 7),
+        ("`\nexport const kicks = ${1}`\nexport const kicks = [3]", 7),
+        ("export const a = 1,\n  kicks = [3]", 6),
+        ("export const {\n  kicks } = { kicks: [3] }", 6),
+        ("let kicks\nkicks = [3]\nexport { kicks }", 5),
+        ("const list = [3]\nexport {\n  list as kicks,\n}", 5),
+        ("export { kicks } from './lib.js'\nconst other = 1", 5),
+        ("export * from './lib.js'", 5),
+    ] {
+        let files = [("main.js", &*format!("{make}{export}")), ("lib.js", lib)];
+        assert_problem_in(&files, "main.js", line, "only hold sounds");
+    }
+    assert_problem(
+        "const f = () => {\n  // export default\n}\nexport default f",
+        4,
+        "default export must be",
+    );
+    assert_problem(
+        "const s = `\nimport './nothing.js'`\nimport './nothing.js'",
+        3,
+        "no such file",
+    );
+}
+
+#[test]
+fn errors_in_promises_nothing_waits_for_are_reported() {
+    let build = "const kicks = []\nconst build = async () => {\n  kicks.push(sound('k'))\n  await 0\n  throw new Error('lost')\n}\n";
+    assert_problem(&format!("{build}build()\nexport {{ kicks }}"), 5, "lost");
+    assert_problem(
+        "Promise.resolve().then(() => {\n  sound(1)\n})",
+        2,
+        "engine must",
+    );
+    assert_problem_in(
+        &[
+            ("main.js", "import './lib.js'\nexport const s = sound('k')"),
+            ("lib.js", "const f = async () => { null.x }\nf()"),
+        ],
+        "lib.js",
+        1,
+        "null",
+    );
+    // The lost error explains the wait.
+    let waits =
+        "\nlet done\nconst wait = new Promise((r) => { done = r })\nbuild().then(done)\nawait wait";
+    assert_problem(&format!("{build}{waits}"), 5, "lost");
+    let (_, _, message) = problem(eval_files(&[("main.js", "Promise.reject('plain')")]));
+    assert!(message.contains("\"plain\""), "{message}");
+}
+
+#[test]
+fn handled_promise_errors_are_not_reported() {
+    let evaluation = eval_files(&[
+        (
+            "main.js",
+            "const fail = async () => { throw new Error('handled') }
+fail().catch(() => {})
+try { await fail() } catch {}
+const late = fail()
+await 0
+await 0
+await late.catch(() => {})
+await Promise.allSettled([fail(), fail()])
+await Promise.any([fail(), 1])
+try { await import('./bad.js') } catch {}
+try { await import('../outside.js') } catch {}
+try { await import('./broken.js') } catch {}
+export const kicks = []
+const fill = async () => { await 0; kicks.push(sound('k')) }
+fill()",
+        ),
+        ("bad.js", "await 0; throw new Error('handled')"),
+        ("broken.js", "let let"),
+    ]);
+    assert_eq!(evaluation.unwrap().batches[0].sounds.len(), 1);
+}
+
+#[test]
+fn repeated_sounds_are_copied_once() {
+    let evaluation = eval(
+        "const s = sound('x'.repeat(1000000), { a: 1 })
+export const b = Array(2000).fill(s)
+export const alone = s
+export default pattern({ bpm: 99 }, [s.play('x'), s.play('x')])",
+    );
+    let engine = &evaluation.sounds[0].sound.engine;
+    let sounds = &evaluation.batches[0].sounds;
+    assert_eq!(sounds.len(), 2000);
+    assert!(sounds.iter().all(|s| Arc::ptr_eq(&s.sound.engine, engine)));
+    let pattern = evaluation.pattern.unwrap();
+    assert!(
+        pattern
+            .events
+            .iter()
+            .all(|e| Arc::ptr_eq(&e.engine, engine))
+    );
+}
+
+#[test]
+fn large_results_count_as_memory_use() {
+    let big = "const big = 'x'.repeat(1000000)\n";
+    for source in [
+        // Text that the values share in JavaScript, but not once copied.
+        "export const b = Array.from({ length: 2000 }, () => sound(big))",
+        "export const b = Array.from({ length: 2000 }, () => sound('a', { [big]: 1 }))",
+        "const s = sound('a')
+export default pattern({ bpm: 99, bars: 256 }, [
+  s.play(Array.from({ length: 2000 }, () => ({ [big]: 1 }))),
+])",
+        // Tracks are copied each time they are used.
+        "const p = Object.fromEntries(Array.from({ length: 20000 }, (_, i) => ['p' + i, i]))
+const t = sound('a').play([p])
+export default pattern({ bpm: 99 }, Array(1000).fill(t))",
+    ] {
+        let (_, _, message) = problem(eval_files(&[("main.js", &format!("{big}{source}"))]));
+        assert!(message.contains("64 MB of memory"), "{source}: {message}");
+    }
 }
 
 #[test]

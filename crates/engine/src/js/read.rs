@@ -1,0 +1,135 @@
+//! Copying the results of `api.js` out of the engine.
+//!
+//! The copies are outside the engine's memory limit, and JavaScript values can
+//! share text that is copied for each of them, so this counts what it copies.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rquickjs::{Array, Error, FromJs, Object, Result};
+
+use super::{Batch, Evaluation, NamedSound, Timer};
+use crate::pattern::{Params, Pattern, Sound, Structure, Track};
+
+/// Roughly what an item takes besides its text.
+const ITEM_BYTES: usize = 100;
+
+pub(super) struct Reader<'a> {
+    /// How many more bytes may be copied.
+    remaining: Cell<usize>,
+    timer: &'a Timer,
+    /// The sounds copied so far, by the id that `api.js` gave them.
+    sounds: RefCell<HashMap<u32, Sound>>,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(memory: usize, timer: &'a Timer) -> Self {
+        Self {
+            remaining: Cell::new(memory),
+            timer,
+            sounds: RefCell::default(),
+        }
+    }
+
+    pub fn evaluation(&self, exports: &Object) -> Result<Evaluation> {
+        Ok(Evaluation {
+            sounds: self.list(exports.get("sounds")?, |sound| self.named_sound(sound))?,
+            batches: self.list(exports.get("batches")?, |batch: Object| {
+                Ok(Batch {
+                    name: self.text(batch.get("name")?)?,
+                    sounds: self.list(batch.get("sounds")?, |sound| self.named_sound(sound))?,
+                })
+            })?,
+            pattern: exports
+                .get::<_, Option<Object>>("pattern")?
+                .map(|pattern| self.pattern(&pattern))
+                .transpose()?,
+        })
+    }
+
+    /// Counts bytes about to be kept. Running out reads as a failed
+    /// allocation. Running out of time also ends the copy.
+    fn count(&self, bytes: usize) -> Result<()> {
+        if self.timer.check() {
+            return Err(Error::Unknown);
+        }
+        let remaining = self.remaining.get().checked_sub(bytes);
+        self.remaining.set(remaining.ok_or(Error::Allocation)?);
+        Ok(())
+    }
+
+    fn text(&self, text: String) -> Result<String> {
+        self.count(text.len())?;
+        Ok(text)
+    }
+
+    fn list<'js, T: FromJs<'js>, R>(
+        &self,
+        array: Array<'js>,
+        read: impl Fn(T) -> Result<R>,
+    ) -> Result<Vec<R>> {
+        array
+            .iter::<T>()
+            .map(|item| {
+                self.count(ITEM_BYTES)?;
+                read(item?)
+            })
+            .collect()
+    }
+
+    fn named_sound(&self, named: Object) -> Result<NamedSound> {
+        Ok(NamedSound {
+            name: self.text(named.get("name")?)?,
+            sound: self.sound(&named.get("sound")?)?,
+        })
+    }
+
+    fn sound(&self, sound: &Object) -> Result<Sound> {
+        let id = sound.get::<_, f64>("id")? as u32;
+        if let Some(known) = self.sounds.borrow().get(&id) {
+            return Ok(known.clone());
+        }
+        self.count(ITEM_BYTES)?;
+        let read = Sound {
+            engine: Arc::from(self.text(sound.get("engine")?)?),
+            params: Arc::new(self.params(sound.get("params")?)?),
+            duration: sound.get("duration")?,
+            seed: seed(sound)?,
+            vary: sound.get("vary")?,
+        };
+        self.sounds.borrow_mut().insert(id, read.clone());
+        Ok(read)
+    }
+
+    fn pattern(&self, pattern: &Object) -> Result<Pattern> {
+        Ok(Pattern::new(Structure {
+            bpm: pattern.get("bpm")?,
+            // JavaScript arithmetic can leave a whole number stored as a float.
+            bars: pattern.get::<_, f64>("bars")? as u32,
+            swing: pattern.get("swing")?,
+            seed: seed(pattern)?,
+            tracks: self.list(pattern.get("tracks")?, |track: Object| {
+                Ok(Track {
+                    sound: self.sound(&track.get("sound")?)?,
+                    steps: self.list(track.get("steps")?, |step: Option<Array>| {
+                        step.map(|params| self.params(params).map(Arc::new))
+                            .transpose()
+                    })?,
+                })
+            })?,
+        }))
+    }
+
+    fn params(&self, entries: Array) -> Result<Params> {
+        let entries = self.list(entries, |entry: Array| {
+            Ok((self.text(entry.get(0)?)?, entry.get(1)?))
+        })?;
+        Ok(entries.into_iter().collect())
+    }
+}
+
+/// `api.js` checks that seeds are whole numbers that a float holds exactly.
+fn seed(object: &Object) -> Result<i64> {
+    Ok(object.get::<_, f64>("seed")? as i64)
+}

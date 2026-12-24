@@ -5,23 +5,26 @@
 //! defines the globals the files use.
 
 mod locate;
+mod read;
+mod tokens;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rquickjs::context::{EvalOptions, intrinsic};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::promise::PromiseState;
-use rquickjs::{Array, Context, Ctx, Exception, FromJs, Function, Module, Object, Runtime, Value};
+use rquickjs::{Context, Ctx, Exception, Function, Module, Object, Persistent, Runtime, Value};
 
 use crate::diagnostic::Diagnostic;
-use crate::pattern::{Params, Pattern, Sound, Structure, Track};
+use crate::pattern::{Pattern, Sound};
 use crate::report::Error;
 use locate::{Location, Sources};
+use read::Reader;
 
 const API: &str = include_str!("js/api.js");
 const API_NAME: &str = "aion:api";
@@ -74,7 +77,8 @@ pub struct Batch {
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub time: Duration,
-    /// Bytes the JavaScript engine may allocate.
+    /// Bytes the JavaScript engine may allocate. The copy of its results may
+    /// take about as much again.
     pub memory: usize,
 }
 
@@ -208,25 +212,24 @@ fn run(root: PathBuf, entry: &str, source: String, limits: Limits) -> Result<Eva
             sources: sources.clone(),
         },
     );
-    let timed_out = Rc::new(Cell::new(false));
-    let deadline = Instant::now() + limits.time;
-    let flag = timed_out.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || {
-        if Instant::now() >= deadline {
-            flag.set(true);
-        }
-        flag.get()
-    })));
+    let timer = Rc::new(Timer {
+        deadline: Instant::now() + limits.time,
+        expired: Cell::new(false),
+    });
+    let interrupt = timer.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || interrupt.check())));
+
+    let rejections = Rejections::track(&runtime);
 
     let context = Context::custom::<Intrinsics>(&runtime).map_err(engine_error)?;
-    context.with(|ctx| {
-        let result = evaluate_module(&ctx, entry, source, &sources, &timed_out);
+    let evaluate = |ctx: Ctx| {
+        let result = evaluate_module(&ctx, entry, source, &sources, &rejections, limits, &timer);
         let thrown = match result {
-            Ok(evaluation) if !timed_out.get() => return Ok(evaluation),
+            Ok(evaluation) if !timer.expired.get() => return Ok(evaluation),
             Ok(_) => return Err(Failure::timeout(limits)),
             Err(Stop::Failed(failure)) => return Err(failure),
             Err(Stop::Engine(rquickjs::Error::Exception)) => ctx.catch(),
-            Err(Stop::Engine(_)) if timed_out.get() => return Err(Failure::timeout(limits)),
+            Err(Stop::Engine(_)) if timer.expired.get() => return Err(Failure::timeout(limits)),
             Err(Stop::Engine(rquickjs::Error::Allocation)) => {
                 return Err(Failure::out_of_memory(limits));
             }
@@ -238,9 +241,71 @@ fn run(root: PathBuf, entry: &str, source: String, limits: Limits) -> Result<Eva
             entry,
             &sources.borrow(),
             limits,
-            timed_out.get(),
+            timer.expired.get(),
         ))
+    };
+    context.with(|ctx| {
+        let result = evaluate(ctx);
+        // The list holds JavaScript values, which must not outlive the engine.
+        rejections.clear();
+        result
     })
+}
+
+/// The time limit of one evaluation.
+struct Timer {
+    deadline: Instant,
+    expired: Cell<bool>,
+}
+
+impl Timer {
+    /// Whether time is up. Once it is, it stays so.
+    fn check(&self) -> bool {
+        if Instant::now() >= self.deadline {
+            self.expired.set(true);
+        }
+        self.expired.get()
+    }
+}
+
+/// Promises that failed with nothing waiting for them, and their reasons.
+#[derive(Clone, Default)]
+struct Rejections(Rc<RefCell<Vec<[Persistent<Value<'static>>; 2]>>>);
+
+impl Rejections {
+    fn track(runtime: &Runtime) -> Self {
+        let rejections = Self::default();
+        let list = rejections.0.clone();
+        runtime.set_host_promise_rejection_tracker(Some(Box::new(
+            move |ctx, promise, reason, is_handled| {
+                let mut list = list.borrow_mut();
+                if !is_handled {
+                    list.push([promise, reason].map(|value| Persistent::save(&ctx, value)));
+                    return;
+                }
+                // Something started waiting after all.
+                let found = list.iter().rposition(|[rejected, _]| {
+                    let rejected = rejected.clone().restore(&ctx);
+                    rejected.is_ok_and(|rejected| rejected == promise)
+                });
+                if let Some(index) = found {
+                    list.remove(index);
+                }
+            },
+        )));
+        rejections
+    }
+
+    fn first_reason<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Option<Value<'js>>> {
+        let first = self.0.borrow().first().map(|[_, reason]| reason.clone());
+        first.map(|reason| reason.restore(ctx)).transpose()
+    }
+
+    fn clear(&self) {
+        // Freeing a value can run code that comes back to the list.
+        let list = self.0.take();
+        drop(list);
+    }
 }
 
 /// Why an evaluation ended early.
@@ -260,7 +325,9 @@ fn evaluate_module(
     entry: &str,
     source: String,
     sources: &RefCell<Sources>,
-    timed_out: &Cell<bool>,
+    rejections: &Rejections,
+    limits: Limits,
+    timer: &Timer,
 ) -> Result<Evaluation, Stop> {
     let mut options = EvalOptions::default();
     options.filename = Some(API_NAME.to_owned());
@@ -269,18 +336,21 @@ fn evaluate_module(
     let (module, promise) = declare(ctx, entry, source, sources)?.eval()?;
     // A failed job belongs to a promise. If the file depends on that promise,
     // the file's own promise fails too.
-    while ctx.drain_jobs().is_err() && !timed_out.get() {}
-    if promise.state() == PromiseState::Pending && !timed_out.get() {
+    while ctx.drain_jobs().is_err() && !timer.expired.get() {}
+    if let Some(result) = promise.result::<Value>() {
+        result?;
+    }
+    if let Some(reason) = rejections.first_reason(ctx)? {
+        return Err(ctx.throw(reason).into());
+    }
+    if promise.state() == PromiseState::Pending && !timer.expired.get() {
         return Err(Stop::Failed(Failure::new(
             "never finished: it awaits a promise that nothing resolves",
         )));
     }
-    if let Some(result) = promise.result::<Value>() {
-        result?;
-    }
 
     let exports: Object = read_exports.call((module.namespace()?,))?;
-    Ok(read_evaluation(&exports)?)
+    Ok(Reader::new(limits.memory, timer).evaluation(&exports)?)
 }
 
 /// Turns a thrown value into a message and the place it came from.
@@ -294,11 +364,8 @@ fn describe(
 ) -> Failure {
     let exception = thrown.as_object().cloned().and_then(Exception::from_object);
     let stack = exception.as_ref().and_then(Exception::stack);
-    let from_api = stack
-        .as_ref()
-        .and_then(|stack| stack.lines().next())
-        .is_some_and(|frame| frame.contains(API_NAME));
-    let from_stack = stack.and_then(|stack| locate::first_frame(&stack, sources));
+    let frame = stack.and_then(|stack| locate::innermost_frame(&stack, sources));
+    let from_stack = frame.as_ref().map(|frame| (frame.file.clone(), frame.line));
     if timed_out {
         // The engine does not record where a loop was interrupted, so the line
         // in the stack can be a different one.
@@ -332,14 +399,17 @@ fn describe(
     if kind == "InternalError" && message == "out of memory" {
         return Failure::out_of_memory(limits).at(from_stack);
     }
-    let location = from_stack
-        .map(|(file, line)| {
-            // Messages from `api.js` start with the function, as in `play(): `.
-            let function = message.split_once("()").filter(|_| from_api);
-            let call = function.zip(line).and_then(|((function, _), line)| {
-                locate::call_line(sources.get(&file)?, line, function)
+    let location = frame
+        .map(|frame| {
+            let line = called_function(&frame, &message).and_then(|function| {
+                locate::call_line(
+                    sources.get(&frame.file)?,
+                    frame.line?,
+                    frame.column,
+                    function,
+                )
             });
-            (file, call.or(line))
+            (frame.file, line.or(frame.line))
         })
         .or_else(|| {
             let name = property("exportName")?;
@@ -355,78 +425,17 @@ fn describe(
     Failure::new(message).at(location)
 }
 
-fn read_evaluation(exports: &Object<'_>) -> rquickjs::Result<Evaluation> {
-    Ok(Evaluation {
-        sounds: read_list(exports.get("sounds")?, read_named_sound)?,
-        batches: read_list(exports.get("batches")?, |batch: Object| {
-            Ok(Batch {
-                name: batch.get("name")?,
-                sounds: read_list(batch.get("sounds")?, read_named_sound)?,
-            })
-        })?,
-        pattern: exports
-            .get::<_, Option<Object>>("pattern")?
-            .map(read_pattern)
-            .transpose()?,
-    })
-}
-
-fn read_list<'js, T: FromJs<'js>, R>(
-    array: Array<'js>,
-    read: impl Fn(T) -> rquickjs::Result<R>,
-) -> rquickjs::Result<Vec<R>> {
-    array.iter::<T>().map(|item| read(item?)).collect()
-}
-
-fn read_named_sound(named: Object<'_>) -> rquickjs::Result<NamedSound> {
-    Ok(NamedSound {
-        name: named.get("name")?,
-        sound: read_sound(named.get("sound")?)?,
-    })
-}
-
-fn read_sound(sound: Object<'_>) -> rquickjs::Result<Sound> {
-    Ok(Sound {
-        engine: Arc::from(sound.get::<_, String>("engine")?),
-        params: Arc::new(read_params(sound.get("params")?)?),
-        duration: sound.get("duration")?,
-        seed: read_seed(&sound)?,
-        vary: sound.get("vary")?,
-    })
-}
-
-fn read_pattern(pattern: Object<'_>) -> rquickjs::Result<Pattern> {
-    Ok(Pattern::new(Structure {
-        bpm: pattern.get("bpm")?,
-        // JavaScript arithmetic can leave a whole number stored as a float.
-        bars: pattern.get::<_, f64>("bars")? as u32,
-        swing: pattern.get("swing")?,
-        seed: read_seed(&pattern)?,
-        tracks: read_list(pattern.get("tracks")?, |track: Object| {
-            Ok(Track {
-                sound: read_sound(track.get("sound")?)?,
-                steps: read_list(track.get("steps")?, |step: Option<Array>| {
-                    step.map(|params| read_params(params).map(Arc::new))
-                        .transpose()
-                })?,
-            })
-        })?,
-    }))
-}
-
-/// `api.js` checks that seeds are whole numbers a float holds exactly.
-fn read_seed(object: &Object<'_>) -> rquickjs::Result<i64> {
-    Ok(object.get::<_, f64>("seed")? as i64)
-}
-
-fn read_params(entries: Array<'_>) -> rquickjs::Result<Params> {
-    entries
-        .iter::<Array>()
-        .map(|entry| {
-            let entry = entry?;
-            Ok((entry.get(0)?, entry.get(1)?))
-        })
-        .collect()
+/// Whether an error comes from a call made directly in `frame`, so that its
+/// line should be where the call starts. Gives the function's name if known.
+fn called_function<'a>(frame: &locate::Frame, message: &'a str) -> Option<Option<&'a str>> {
+    match frame.callees.last() {
+        // Messages from `api.js` start with the function, as in `play(): `.
+        Some(callee) if callee.contains(API_NAME) => {
+            Some(message.split_once("()").map(|(function, _)| function))
+        }
+        None if message == "not a function" => Some(None),
+        _ => None,
+    }
 }
 
 /// The name of a `.js` file in the library: its path from the root, with links
@@ -520,7 +529,7 @@ fn declare<'js>(
         let thrown = ctx.catch();
         let sources = sources.borrow();
         if let Some(exception) = thrown.as_object().cloned().and_then(Exception::from_object)
-            && locate::first_frame(&exception.stack().unwrap_or_default(), &sources).is_none()
+            && locate::innermost_frame(&exception.stack().unwrap_or_default(), &sources).is_none()
         {
             // The one such error is for exporting a name that is not declared.
             let message = exception.message().unwrap_or_default();
@@ -530,7 +539,7 @@ fn declare<'js>(
                 .and_then(|export| locate::export_line(sources.get(name)?, export));
             if let Err(error) = exception
                 .as_object()
-                .set("stack", locate::frame(name, line))
+                .set("stack", locate::stack(name, line))
             {
                 return error;
             }
@@ -543,7 +552,7 @@ fn declare<'js>(
 /// JavaScript is running.
 fn throw_at(ctx: &Ctx<'_>, message: &str, file: &str, line: Option<u32>) -> rquickjs::Error {
     let thrown = Exception::from_message(ctx.clone(), message).and_then(|exception| {
-        let stack = locate::frame(file, line);
+        let stack = locate::stack(file, line);
         exception.as_object().set("stack", stack)?;
         Ok(exception.throw())
     });
