@@ -8,7 +8,9 @@ version = "0.1.0"
 dependencies = [
  "aion-engine",
  "clap",
+ "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

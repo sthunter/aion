@@ -21,7 +21,7 @@ use rquickjs::promise::PromiseState;
 use rquickjs::{Context, Ctx, Exception, Function, Module, Object, Persistent, Runtime, Value};
 
 use crate::diagnostic::Diagnostic;
-use crate::pattern::{Pattern, Sound};
+use crate::pattern::{Origin, Pattern, Sound};
 use crate::report::Error;
 use locate::{Location, Sources};
 use read::Reader;
@@ -59,6 +59,20 @@ pub struct Evaluation {
     pub batches: Vec<Batch>,
     /// The default export.
     pub pattern: Option<Pattern>,
+    sources: Sources,
+}
+
+impl Evaluation {
+    /// The line of the call that `origin` stands for, in the file it names.
+    /// `function` is the name of what was called.
+    pub fn line(&self, origin: &Origin, function: &str) -> u32 {
+        self.sources
+            .get(&*origin.file)
+            .and_then(|source| {
+                locate::call_line(source, origin.line, origin.column, Some(function))
+            })
+            .unwrap_or(origin.line)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -350,7 +364,8 @@ fn evaluate_module(
     }
 
     let exports: Object = read_exports.call((module.namespace()?,))?;
-    Ok(Reader::new(limits.memory, timer).evaluation(&exports)?)
+    let sources = sources.borrow();
+    Ok(Reader::new(limits.memory, timer, &sources).evaluation(&exports)?)
 }
 
 /// Turns a thrown value into a message and the place it came from.

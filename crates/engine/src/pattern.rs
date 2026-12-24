@@ -18,6 +18,15 @@ pub const SYNTH_SEED_LIMIT: u32 = 1 << 24;
 
 pub type Params = BTreeMap<String, f64>;
 
+/// Where a library file made something, as the JavaScript engine counts.
+/// [`Evaluation::line`](crate::js::Evaluation::line) gives the line to report.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Origin {
+    pub file: Arc<str>,
+    pub(crate) line: u32,
+    pub(crate) column: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sound {
     pub engine: Arc<str>,
@@ -27,6 +36,8 @@ pub struct Sound {
     pub seed: i64,
     /// Whether the synth seed changes with each pattern cycle.
     pub vary: bool,
+    /// The call of `sound`.
+    pub origin: Option<Origin>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +46,8 @@ pub struct Track {
     /// The steps as written, before repeating to fill the cycle: `None` is a
     /// rest, and a hit holds its parameter overrides.
     pub steps: Vec<Option<Arc<Params>>>,
+    /// The call of `play`.
+    pub origin: Option<Origin>,
 }
 
 /// The settings and tracks of a pattern, as written in the file.

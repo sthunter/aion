@@ -1,0 +1,428 @@
+//! Compiling `engines/*.scd` into `.cache/`, and checking the engine contract.
+//!
+//! An engine is a file that evaluates to a SynthDef with the file's name. It
+//! compiles to `.cache/<engine>.scsyndef`, with its parameter specs in
+//! `.cache/<engine>.specs.json`.
+
+mod cache;
+mod source;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::diagnostic::Diagnostic;
+use crate::report::Error;
+use crate::sclang::{
+    COMPILE, Control, Description, GivenSpec, Limits, Lost, Reply, SpecFields, Worker,
+};
+use crate::supercollider::Installation;
+use cache::Cache;
+
+pub const DIRECTORY: &str = "engines";
+pub const CACHE_DIRECTORY: &str = ".cache";
+
+/// Controls that Aion sets itself, so sounds cannot.
+pub const RESERVED: [&str; 3] = ["out", "seed", "gate"];
+
+/// How often to start over when the file changes while it compiles.
+const ATTEMPTS: u32 = 5;
+
+/// What a parameter accepts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamSpec {
+    /// Can be above `max` for a parameter that runs backwards.
+    pub min: f64,
+    pub max: f64,
+    pub warp: Warp,
+    /// The value of the SynthDef's control, which is what plays when a sound
+    /// does not set the parameter.
+    pub default: f64,
+    pub units: String,
+}
+
+impl ParamSpec {
+    pub fn contains(&self, value: f64) -> bool {
+        (self.min.min(self.max)..=self.min.max(self.max)).contains(&value)
+    }
+}
+
+/// How a parameter's range is spread out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Warp {
+    /// As SuperCollider calls it: `lin`, `exp`, `amp`, `db`, `sin` or `cos`.
+    Named(String),
+    /// The curvature of an exponential segment.
+    Curve(f64),
+}
+
+/// By parameter name.
+pub type Specs = BTreeMap<String, ParamSpec>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Compiled,
+    /// The cache was up to date.
+    Unchanged,
+    /// The cache still holds the last version that compiled, if there was one.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Engine {
+    pub name: String,
+    pub status: Status,
+    /// Matches the source file, so `None` if that does not compile.
+    pub specs: Option<Specs>,
+}
+
+/// The state of every engine, sorted by name.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Build {
+    pub engines: Vec<Engine>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Compiles the engines of one library, keeping `sclang` running in between.
+/// Dropping it stops `sclang`.
+pub struct Compiler {
+    root: PathBuf,
+    sclang_version: String,
+    worker: Worker,
+    limits: Limits,
+}
+
+impl Compiler {
+    /// `sclang` starts when there is something to compile.
+    pub fn new(library_root: &Path, installation: &Installation, limits: Limits) -> Self {
+        Self {
+            root: library_root.to_owned(),
+            sclang_version: installation.sclang_version.clone(),
+            worker: Worker::new(&installation.binaries.sclang, limits),
+            limits,
+        }
+    }
+
+    /// The process ID of `sclang` while it runs.
+    pub fn sclang_pid(&self) -> Option<u32> {
+        self.worker.pid()
+    }
+
+    /// Compiles the engines that changed. Problems in an engine are
+    /// diagnostics; an error means that nothing can be compiled.
+    pub fn build(&mut self) -> Result<Build, Error> {
+        let mut build = Build::default();
+        let files = engine_files(&self.root)?;
+        if files.is_empty() {
+            return Ok(build);
+        }
+        let root = self.root.canonicalize().map_err(|e| {
+            Error::new(
+                "library_unreadable",
+                format!("could not open {}: {e}", self.root.display()),
+            )
+        })?;
+        let cache = Cache::open(&root)?;
+        for file in files {
+            let name = match engine_name(&file) {
+                Ok(name) => name,
+                Err(diagnostic) => {
+                    build.diagnostics.push(diagnostic);
+                    continue;
+                }
+            };
+            let (status, specs) = match self.compile(&root, &file, &name, &cache)? {
+                Ok((status, specs)) => (status, Some(specs)),
+                Err(diagnostics) => {
+                    build.diagnostics.extend(diagnostics);
+                    (Status::Failed, None)
+                }
+            };
+            build.engines.push(Engine {
+                name,
+                status,
+                specs,
+            });
+        }
+        Ok(build)
+    }
+
+    /// `file` is relative to `root`, which must be absolute because `sclang`
+    /// can have another working directory.
+    fn compile(
+        &mut self,
+        root: &Path,
+        file: &Path,
+        name: &str,
+        cache: &Cache,
+    ) -> Result<Result<(Status, Specs), Vec<Diagnostic>>, Error> {
+        let path = root.join(file);
+        let problem = |message: String| vec![Diagnostic::error(message).in_file(file)];
+        let mut source = match std::fs::read(&path) {
+            Ok(source) => source,
+            Err(e) => return Ok(Err(problem(format!("could not read the file: {e}")))),
+        };
+
+        for _ in 0..ATTEMPTS {
+            let key = cache::key(&[
+                env!("CARGO_PKG_VERSION").as_bytes(),
+                COMPILE.as_bytes(),
+                self.sclang_version.as_bytes(),
+                &source,
+            ]);
+            if let Some(specs) = cache.load(name, &key)? {
+                return Ok(Ok((Status::Unchanged, specs)));
+            }
+
+            let def = cache.temporary(name, "scsyndef")?;
+            let answer = self.worker.compile(&path, def.path())?;
+
+            // `sclang` read the file by itself, so make sure that it got this
+            // version.
+            match std::fs::read(&path) {
+                Ok(now) if now == source => {}
+                Ok(now) => {
+                    source = now;
+                    continue;
+                }
+                Err(e) => return Ok(Err(problem(format!("could not read the file: {e}")))),
+            }
+            let text = String::from_utf8_lossy(&source);
+            let specs = match answer {
+                Ok((reply, posted)) => check_reply(reply, &posted, file, name, &text),
+                Err(Lost::TimedOut) => Err(problem(format!(
+                    "stopped compiling after {} seconds; look for a loop that never ends",
+                    self.limits.compile.as_secs_f64()
+                ))),
+                Err(Lost::Quit) => Err(problem(
+                    "sclang quit while compiling this file; look for code that exits or crashes it"
+                        .to_owned(),
+                )),
+            };
+            return match specs {
+                Ok(specs) => {
+                    cache.store(name, &key, def, &specs)?;
+                    Ok(Ok((Status::Compiled, specs)))
+                }
+                Err(diagnostics) => Ok(Err(diagnostics)),
+            };
+        }
+        Ok(Err(problem(
+            "the file kept changing while it was compiled; try again".to_owned(),
+        )))
+    }
+}
+
+/// The path of each engine from the library root, sorted.
+fn engine_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
+    let directory = root.join(DIRECTORY);
+    let unreadable = |e: std::io::Error| {
+        Error::new(
+            "library_unreadable",
+            format!("could not list {}: {e}", directory.display()),
+        )
+    };
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unreadable(e)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let name = PathBuf::from(entry.map_err(unreadable)?.file_name());
+        let hidden = name.as_os_str().as_encoded_bytes().starts_with(b".");
+        if !hidden && name.extension().is_some_and(|e| e == "scd") {
+            files.push(Path::new(DIRECTORY).join(name));
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn engine_name(file: &Path) -> Result<String, Diagnostic> {
+    file.file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|name| !name.contains(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Diagnostic::error("the file name must be valid UTF-8 without control characters")
+                .in_file(file)
+        })
+}
+
+/// The specs of an engine that keeps the contract, or everything wrong with it.
+fn check_reply(
+    reply: Reply,
+    posted: &str,
+    file: &Path,
+    name: &str,
+    source: &str,
+) -> Result<Specs, Vec<Diagnostic>> {
+    let at = |message: String, line: Option<u32>| {
+        let diagnostic = Diagnostic::error(message).in_file(file);
+        match line {
+            Some(line) => diagnostic.at_line(line),
+            None => diagnostic,
+        }
+    };
+    match reply {
+        Reply::Ok(description) => check_contract(description, name).map_err(|problems| {
+            let line = source::only_line_of(source, "SynthDef");
+            problems.into_iter().map(|p| at(p, line)).collect()
+        }),
+        Reply::Syntax => {
+            let (message, line) = source::syntax_error(posted, source);
+            Err(vec![at(message, line)])
+        }
+        Reply::Failed { message, selector } => {
+            let line = selector.and_then(|selector| source::only_line_of(source, &selector));
+            let message = message.trim().trim_start_matches("ERROR: ").to_owned();
+            Err(vec![at(message, line)])
+        }
+        Reply::NoSynthdef { found } => Err(vec![at(
+            format!(
+                "the file must end with a SynthDef, but its value is of class {found}; write \
+                 SynthDef(\\{name}, {{ ... }}) as the last expression"
+            ),
+            None,
+        )]),
+    }
+}
+
+fn check_contract(description: Description, name: &str) -> Result<Specs, Vec<String>> {
+    let mut problems = Vec::new();
+    if description.name != name {
+        problems.push(format!(
+            "the SynthDef is called {:?}, but the file is {name}.scd; give both the same name",
+            description.name
+        ));
+    }
+
+    let has = |name: &str| description.controls.iter().any(|c| c.name == name);
+    for (control, purpose) in [
+        ("out", "the bus to play to"),
+        ("amp", "the level of a sound"),
+        ("seed", "the seed for RandSeed.ir"),
+        ("gate", "which ends a sound when it goes to 0"),
+    ] {
+        if !has(control) {
+            problems.push(format!("there is no control {control:?}, {purpose}"));
+        }
+    }
+    if has("out") {
+        check_outputs(&description, &mut problems);
+    }
+    if has("seed") && !description.seeded {
+        problems.push(
+            "the seed control does not feed RandSeed.ir, so noise would differ each time; add \
+             RandSeed.ir(1, seed)"
+                .to_owned(),
+        );
+    }
+
+    let mut specs = Specs::new();
+    for control in &description.controls {
+        if RESERVED.contains(&control.name.as_str()) {
+            continue;
+        }
+        match check_control(control) {
+            Ok(spec) => {
+                specs.insert(control.name.clone(), spec);
+            }
+            Err(problem) => problems.push(problem),
+        }
+    }
+    for spec in description.specs.iter().filter(|spec| !has(spec)) {
+        problems.push(format!(
+            "metadata has a spec for {spec:?}, but there is no such control"
+        ));
+    }
+
+    if problems.is_empty() {
+        Ok(specs)
+    } else {
+        Err(problems)
+    }
+}
+
+fn check_outputs(description: &Description, problems: &mut Vec<String>) {
+    if description.outputs.is_empty() {
+        problems.push("there is no output; add Out.ar(out, ...) with two channels".to_owned());
+    }
+    for output in &description.outputs {
+        let ugen = &output.ugen;
+        if !output.to_out {
+            problems.push(format!(
+                "{ugen} does not write to the bus in the out control; use {ugen}.ar(out, ...)"
+            ));
+        }
+        if !output.audio {
+            problems.push(format!(
+                "{ugen} writes a control signal; use {ugen}.ar to write audio"
+            ));
+        } else if output.channels != 2 {
+            problems.push(format!(
+                "the output must be stereo, but {ugen} writes {} channel{}",
+                output.channels,
+                if output.channels == 1 { "" } else { "s" }
+            ));
+        }
+    }
+}
+
+fn check_control(control: &Control) -> Result<ParamSpec, String> {
+    let name = &control.name;
+    if control.channels != 1 {
+        return Err(format!(
+            "control {name:?} is an array of {} values, but a parameter is a single number",
+            control.channels
+        ));
+    }
+    let Some(default) = control.default else {
+        return Err(format!("the default of control {name:?} is not a number"));
+    };
+    let spec = match &control.spec {
+        Some(GivenSpec::Valid(SpecFields {
+            min: Some(min),
+            max: Some(max),
+            warp: Some(warp),
+            units,
+        })) => ParamSpec {
+            min: *min,
+            max: *max,
+            warp: warp.clone(),
+            default,
+            units: units.clone(),
+        },
+        // The contract asks for a spec for every control but this one.
+        None if name == "amp" => ParamSpec {
+            min: 0.0,
+            max: 1.0,
+            warp: Warp::Named("amp".to_owned()),
+            default,
+            units: String::new(),
+        },
+        None => {
+            return Err(format!(
+                "control {name:?} has no spec; add one to the SynthDef, as in \
+                 metadata: (specs: ({name}: [0, 1, \\lin, 0, {default}]))"
+            ));
+        }
+        Some(_) => {
+            return Err(format!(
+                "the spec of control {name:?} is not valid; write it as \
+                 [min, max, warp, step, default, units]"
+            ));
+        }
+    };
+    if !spec.contains(default) {
+        return Err(format!(
+            "the default of control {name:?} is {default}, outside its range of {} to {}",
+            spec.min, spec.max
+        ));
+    }
+    Ok(spec)
+}
