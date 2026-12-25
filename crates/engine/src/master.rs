@@ -20,7 +20,7 @@ const SILENT_FRAMES: usize = RATE as usize / 10;
 const LEAD_IN_FRAMES: usize = 8;
 
 /// 5 ms, after the last sample that is above [`TAIL_LEVEL`].
-const FADE_OUT_FRAMES: usize = RATE as usize / 200;
+pub(crate) const FADE_OUT_FRAMES: usize = RATE as usize / 200;
 
 /// How much power the fold-down may lose. Identical channels lose nothing, and
 /// unrelated ones 3 dB. More than that means that they cancel out.
@@ -88,8 +88,9 @@ pub struct Mastered {
 pub enum Edges {
     /// A loop as long as the channels: nothing is trimmed or faded.
     Loop,
-    /// A pattern that starts on its first frame, which therefore gets no
-    /// lead-in, and that is at least `frames` long, plus its tail.
+    /// A pattern that is at least `frames` long, plus its tail. Its start is
+    /// left as it is: a ramp in front would move the beat, and one in place
+    /// would take the attack of a hit on the first frame.
     Pattern { frames: usize },
 }
 
@@ -124,12 +125,6 @@ pub fn master_pattern(
         for channel in &mut channels {
             channel.truncate(end);
             fade_out(channel);
-            // In place, as anything in front would move the beat.
-            if channel.first().is_some_and(|first| *first != 0.0) {
-                for (index, sample) in channel.iter_mut().take(LEAD_IN_FRAMES).enumerate() {
-                    *sample *= index as f64 / LEAD_IN_FRAMES as f64;
-                }
-            }
         }
     }
     quantize(&channels, gain, depth, seed, cut)

@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::diagnostic::Diagnostic;
 use crate::engines::{self, Build, Compiler};
 use crate::js::{self, Evaluation};
-use crate::master::{self, Channels, Edges};
+use crate::master::{self, Channels, Edges, FADE_OUT_FRAMES};
 use crate::pattern::{Event, Pattern};
 use crate::render::{self, CHANNELS, CUT_ROOM, Hit, RATE, Voice};
 use crate::report::Error;
@@ -123,12 +123,21 @@ pub fn export_pattern(
             return Err(failure(&label, &evaluation, pattern, hit, &message));
         }
         let (frames, _) = voice.samples.as_chunks::<{ CHANNELS as usize }>();
+        // A voice that is not cut off can reach the cap and stop there. In a
+        // loop that is not the end of the file, which would be faded.
+        let fades = bounce.tail_wrap && hit.cut.is_none();
         for (offset, frame) in frames.iter().enumerate() {
+            let left = hit.length - 1 - offset;
+            let gain = if fades && left < FADE_OUT_FRAMES {
+                left as f64 / FADE_OUT_FRAMES as f64
+            } else {
+                1.0
+            };
             let at = hit.start + offset;
             // The tail of a loop goes on at its start.
             let at = if bounce.tail_wrap { at % total } else { at };
             for (channel, sample) in mix.iter_mut().zip(frame) {
-                channel[at] += f64::from(*sample);
+                channel[at] += f64::from(*sample) * gain;
             }
         }
         if hit.is_limit && voice.sounding_at_cut {
@@ -137,7 +146,7 @@ pub fn export_pattern(
             overdue.insert(engine);
         }
         if voice.running {
-            endless.insert(engine);
+            endless.insert((engine, hit.event.duration.is_some()));
         }
     }
 
@@ -172,11 +181,16 @@ pub fn export_pattern(
              stereo preview; end the voice with doneAction: 2 in the engine"
         ));
     }
-    for engine in endless {
+    for (engine, has_duration) in endless {
+        let fix = if has_duration {
+            "shorten its duration or its release"
+        } else {
+            "set a duration"
+        };
         warnings.push(format!(
             "a voice of the engine {engine:?} had not ended {CAP_SECONDS} seconds after the last \
-             cycle, the longest that an export follows it; end the voice with doneAction: 2 in \
-             the engine, or set a duration"
+             cycle, the longest that an export follows it, so it is faded out there; end the \
+             voice with doneAction: 2 in the engine, or {fix}"
         ));
     }
 

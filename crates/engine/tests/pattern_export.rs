@@ -459,3 +459,91 @@ fn a_silent_pattern_is_as_long_as_its_cycles() {
     assert_eq!(bounced.warnings, ["the export is silent"]);
     assert!(samples.iter().all(|x| *x == 0.0));
 }
+
+#[test]
+fn an_attack_on_the_first_frame_is_kept() {
+    // One sample at full level, then a quiet tone.
+    let click = |tone: f64| {
+        let dir = pattern_library(
+            "export default pattern({ bpm: 120 }, [sound('click').play('x...............')])",
+        );
+        let source = format!(
+            r#"SynthDef(\click, {{ |out = 0, amp = 0.5, seed = 0, gate = 1|
+                RandSeed.ir(1, seed);
+                Out.ar(out, (Impulse.ar(0, 0, amp)
+                    + (SinOsc.ar(200, 0, {tone}) * EnvGen.ar(Env.perc(0, 0.1), doneAction: 2))
+                    + (DC.ar(0) * Line.kr(0, 1, 0.2, doneAction: 2))) ! 2);
+            }})
+            "#
+        );
+        fs::write(dir.path().join("engines/click.scd"), source).unwrap();
+        dir
+    };
+    for tone in [0.1, 0.0] {
+        let dir = click(tone);
+        for how in [ONCE, WRAPPED, STEREO] {
+            let (bounced, samples) = bounce(dir.path(), how);
+            assert_eq!(bounced.frames, 96_000, "{how:?}");
+            let peak = bounced.peak_dbfs.unwrap();
+            assert!((peak + 0.5).abs() < 0.01, "{tone} {how:?}: {peak}");
+            let first = samples[0];
+            assert!((first - 0.944).abs() < 0.001, "{tone} {how:?}: {first}");
+        }
+    }
+}
+
+/// The largest step from one sample to the next, without the dither.
+fn largest_step(samples: &[f32]) -> f32 {
+    let steps = samples.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+    steps.fold(0.0, f32::max)
+}
+
+#[test]
+fn a_voice_that_reaches_the_cap_does_not_click_in_a_loop() {
+    // At 60 bpm a step is 12000 frames. The only hit is on step 45 of 64, so
+    // the loop would cut it 11 seconds after its end, past the cap.
+    let dir = pattern_library(&format!(
+        "export default pattern({{ bpm: 60, bars: 4 }}, [
+            sound('beep', {{ frames: 2000000 }}).play('{}x{}'),
+        ])",
+        ".".repeat(44),
+        ".".repeat(19),
+    ));
+    let (bounced, samples) = bounce(dir.path(), WRAPPED);
+    assert_eq!(bounced.frames, 768_000);
+    // It is followed up to 10 seconds into the loop, where it fades out.
+    assert_eq!(sounding(&samples)[0].0, 0);
+    assert!(samples[479_000].abs() > 0.9);
+    assert!(samples[480_000..528_000].iter().all(|x| x.abs() <= QUIET));
+    let step = largest_step(&samples[470_000..490_000]);
+    assert!(step < 0.01, "{step}");
+    // The edges of the file are not faded.
+    assert!(samples[0].abs() > 0.9 && samples[767_999].abs() > 0.9);
+    let [warning] = &bounced.warnings[..] else {
+        panic!("{:?}", bounced.warnings);
+    };
+    assert!(warning.contains("faded out there"), "{warning}");
+    assert!(warning.ends_with("or set a duration"), "{warning}");
+
+    // A duration that ends after the cap, in stereo.
+    let dir = pattern_library(
+        "export default pattern({ bpm: 140 }, [
+            sound('beep', { frames: 2000000 }, { duration: 14 }).play('x...............'),
+        ])",
+    );
+    let how = Bounce {
+        tail_wrap: true,
+        ..STEREO
+    };
+    let (bounced, samples) = bounce(dir.path(), how);
+    // The end of the voice, 10 seconds after the cycle, is 10 s into the loop.
+    let end = 480_000 % bounced.frames;
+    assert!(largest_step(&samples[end - 1000..end + 1000]) < 0.01);
+    let [warning] = &bounced.warnings[..] else {
+        panic!("{:?}", bounced.warnings);
+    };
+    assert!(
+        warning.ends_with("shorten its duration or its release"),
+        "{warning}"
+    );
+}
