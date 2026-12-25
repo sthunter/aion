@@ -50,6 +50,12 @@ pub fn decibels(level: f64) -> f64 {
 /// The average of the channels, and how many decibels of power that lost if it
 /// is too much. The loss is infinite when nothing is left.
 pub fn fold_down(channels: &Channels) -> (Channels, Option<f64>) {
+    let (mono, loss) = fold(channels);
+    (vec![mono], (loss > MAX_FOLD_LOSS_DB).then_some(loss))
+}
+
+/// The average of the channels, and how many decibels of power that lost.
+pub fn fold(channels: &Channels) -> (Vec<f64>, f64) {
     let count = channels.len() as f64;
     let frames = channels.first().map_or(0, Vec::len);
     let mono: Vec<f64> = (0..frames)
@@ -63,7 +69,7 @@ pub fn fold_down(channels: &Channels) -> (Channels, Option<f64>) {
     } else {
         0.0
     };
-    (vec![mono], (loss > MAX_FOLD_LOSS_DB).then_some(loss))
+    (mono, loss)
 }
 
 /// Finished samples.

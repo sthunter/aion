@@ -3,6 +3,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use aion_engine::analyze::{self, Analysis};
 use aion_engine::check::{self, Checked, Inspected, InspectedSound, SoundSettings};
 use aion_engine::diagnostic::Diagnostic;
 use aion_engine::engines::{ParamSpec, Status, Warp};
@@ -45,6 +46,11 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         profile: ProfileArg,
     },
+    /// Measure a WAV file: levels, loudness, brightness, onsets and more.
+    Analyze {
+        /// A 16-bit, 24-bit or 32-bit float WAV.
+        file: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, Default, ValueEnum)]
@@ -84,6 +90,11 @@ fn main() -> ExitCode {
             }
             Some(Command::Check) => run(cli.json, check::check, show_checked),
             Some(Command::Inspect) => run(cli.json, check::inspect, show_inspected),
+            Some(Command::Analyze { file }) => run(
+                cli.json,
+                |dir, _| Ok((analyze::analyze(dir, &file)?, Vec::new())),
+                show_analysis,
+            ),
             Some(Command::Export {
                 file,
                 sound,
@@ -296,6 +307,50 @@ fn export_failure(exported: &Exported) -> Option<Error> {
         exported.failed.join(", ")
     );
     Some(Error::new("export_failed", message))
+}
+
+// Writing to a string cannot fail.
+fn show_analysis(analysis: &Analysis) -> String {
+    let number = |value: Option<f64>, digits: usize, unit: &str| match value {
+        Some(value) => format!("{value:.digits$} {unit}"),
+        None => "none".to_owned(),
+    };
+    let onsets: Vec<_> = analysis
+        .onsets
+        .iter()
+        .map(|onset| format!("{onset:.3}"))
+        .collect();
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "{}: {} Hz, {}-bit, {}, {:.3} s",
+        analysis.file,
+        analysis.sample_rate,
+        analysis.bits,
+        if analysis.channels == 1 {
+            "mono"
+        } else {
+            "stereo"
+        },
+        analysis.duration
+    );
+    for (name, value) in [
+        ("peak", number(analysis.peak_dbfs, 2, "dBFS")),
+        ("rms", number(analysis.rms_dbfs, 2, "dBFS")),
+        ("loudness", number(analysis.lufs, 2, "LUFS")),
+        (
+            "spectral centroid",
+            number(analysis.spectral_centroid_hz, 0, "Hz"),
+        ),
+        ("onsets (s)", onsets.join(", ")),
+        ("dc offset", format!("{:.5}", analysis.dc_offset)),
+        ("tail", number(analysis.tail_seconds, 3, "s")),
+        ("mono loss", number(analysis.mono_loss_db, 2, "dB")),
+    ] {
+        let value = if value.is_empty() { "none" } else { &value };
+        let _ = writeln!(text, "  {name}: {value}");
+    }
+    text
 }
 
 fn show_spec(spec: &ParamSpec) -> String {

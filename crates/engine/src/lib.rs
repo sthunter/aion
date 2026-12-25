@@ -1,6 +1,7 @@
 //! Core of Aion: library configuration, JavaScript sounds and patterns,
 //! SuperCollider engines, and the types every command reports with.
 
+pub mod analyze;
 pub mod check;
 pub mod config;
 pub mod diagnostic;

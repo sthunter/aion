@@ -43,6 +43,12 @@ Run these from the folder that holds `aion.json`.
 6. Read what it reports for each sound: the length, the peak and any warnings,
    such as a sound that never ends or one that cancels out in mono.
 
+7. Measure an export, to check it against what you meant to make:
+
+   ```sh
+   aion analyze exports/kick.wav
+   ```
+
 Name one sound (`kick`, `kicks-3`) or a whole batch (`kicks`) to export only
 that. The default profile, `digitakt-1`, is 16-bit mono; `stereo` is 24-bit
 stereo:
@@ -57,12 +63,34 @@ Exports are normalized to `headroom_dbfs` in `aion.json`, -0.5 unless set, so
 below -60 dBFS, at the latest 10 seconds after its release, or after its start
 if it has no `duration`.
 
+Analyze takes any 16-bit, 24-bit or 32-bit float WAV, mono or stereo, not only
+exports. It reports, with these names under `--json`:
+
+- `peak_dbfs`, `rms_dbfs`: the largest sample and the average level. A
+  full-scale sine has an RMS of -3.01. An export's peak is the headroom, so use
+  the `rendered_peak_dbfs` of the export to see how loud the engine is.
+- `lufs`: loudness by ITU-R BS.1770, `null` if the file is shorter than 0.4 s or
+  too quiet.
+- `spectral_centroid_hz`: the mean frequency by power. Higher is brighter.
+- `onsets`: the times in seconds where the level jumps up. A hit less than 6 dB
+  louder than what still rings, or a slow fade-in, is missed.
+- `dc_offset`: the mean sample, where 1 is full scale. It should be near 0.
+- `tail_seconds`: from the peak until the sound stays 60 dB below it.
+- `mono_loss_db`: the power lost in mono, `null` for a mono file. 0 is none, 3
+  is unrelated channels, and channels that cancel out entirely give 120.
+
+A measurement of silence is `null`.
+
+The `digitakt-1` export is already mono, so to measure mono loss export with
+`--profile stereo`, which replaces the same file.
+
 Add `--json` to read the result as a program. It prints one line:
 
 ```sh
 aion check --json
 aion inspect --json
 aion export patterns/first.js --json
+aion analyze exports/kick.wav --json
 ```
 
 Success is `{"ok": true, "result": ..., "diagnostics": [...]}`. Failure has a

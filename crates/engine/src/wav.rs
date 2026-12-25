@@ -1,10 +1,38 @@
-//! Reading the WAV files that `scsynth` renders, and writing exports.
+//! Reading WAV files, and writing exports.
 
 /// Interleaved 32-bit float samples.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FloatWav {
     pub rate: u32,
     pub channels: u16,
+    pub samples: Vec<f32>,
+}
+
+/// The kinds of sample that can be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    Pcm16,
+    Pcm24,
+    Float32,
+}
+
+impl Encoding {
+    pub fn bits(self) -> u16 {
+        match self {
+            Encoding::Pcm16 => 16,
+            Encoding::Pcm24 => 24,
+            Encoding::Float32 => 32,
+        }
+    }
+}
+
+/// Any WAV that can be read, with interleaved samples where 1.0 is full scale.
+/// A 32-bit float holds all three encodings exactly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wav {
+    pub rate: u32,
+    pub channels: u16,
+    pub encoding: Encoding,
     pub samples: Vec<f32>,
 }
 
@@ -36,6 +64,24 @@ const FORMAT_EXTENSIBLE: u16 = 0xfffe;
 
 /// Reads a WAV of 32-bit floats. The error says what is wrong with it.
 pub fn read_float(bytes: &[u8]) -> Result<FloatWav, String> {
+    let wav = read(bytes)?;
+    if wav.encoding != Encoding::Float32 {
+        return Err(format!(
+            "it has {} channels of {} bits, not 32-bit floats",
+            wav.channels,
+            wav.encoding.bits()
+        ));
+    }
+    Ok(FloatWav {
+        rate: wav.rate,
+        channels: wav.channels,
+        samples: wav.samples,
+    })
+}
+
+/// Reads a WAV of 16-bit or 24-bit whole numbers, or 32-bit floats. The error
+/// says what is wrong with it.
+pub fn read(bytes: &[u8]) -> Result<Wav, String> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("it is not a WAV file".to_owned());
     }
@@ -50,15 +96,17 @@ pub fn read_float(bytes: &[u8]) -> Result<FloatWav, String> {
         match &[a, b, c, d] {
             b"fmt " => format = Some(read_format(chunk)?),
             b"data" => {
-                let (rate, channels) = format.ok_or("its data comes before its format")?;
-                let (samples, extra) = chunk.as_chunks::<4>();
-                if !extra.is_empty() || samples.len() % usize::from(channels) != 0 {
+                let (rate, channels, encoding) =
+                    format.ok_or("its data comes before its format")?;
+                let width = usize::from(encoding.bits() / 8);
+                if chunk.len() % (width * usize::from(channels)) != 0 {
                     return Err("its last frame is incomplete".to_owned());
                 }
-                return Ok(FloatWav {
+                return Ok(Wav {
                     rate,
                     channels,
-                    samples: samples.iter().copied().map(f32::from_le_bytes).collect(),
+                    encoding,
+                    samples: decode(chunk, encoding),
                 });
             }
             _ => {}
@@ -69,8 +117,30 @@ pub fn read_float(bytes: &[u8]) -> Result<FloatWav, String> {
     Err("it has no data".to_owned())
 }
 
-/// The sample rate and channel count.
-fn read_format(chunk: &[u8]) -> Result<(u32, u16), String> {
+fn decode(data: &[u8], encoding: Encoding) -> Vec<f32> {
+    match encoding {
+        Encoding::Pcm16 => {
+            let samples = data.as_chunks::<2>().0.iter();
+            samples
+                .map(|sample| f32::from(i16::from_le_bytes(*sample)) / 32_768.0)
+                .collect()
+        }
+        Encoding::Pcm24 => {
+            let samples = data.as_chunks::<3>().0.iter();
+            // In the top of 32 bits, so that the sign is right.
+            samples
+                .map(|&[a, b, c]| i32::from_le_bytes([0, a, b, c]) as f32 / 2_147_483_648.0)
+                .collect()
+        }
+        Encoding::Float32 => {
+            let samples = data.as_chunks::<4>().0.iter();
+            samples.copied().map(f32::from_le_bytes).collect()
+        }
+    }
+}
+
+/// The sample rate, channel count and encoding.
+fn read_format(chunk: &[u8]) -> Result<(u32, u16, Encoding), String> {
     let short = |at: usize| Some(u16::from_le_bytes([*chunk.get(at)?, *chunk.get(at + 1)?]));
     let read = || {
         let mut tag = short(0)?;
@@ -80,12 +150,19 @@ fn read_format(chunk: &[u8]) -> Result<(u32, u16), String> {
         let rate = u32::from(short(4)?) | u32::from(short(6)?) << 16;
         Some((tag, short(2)?, rate, short(14)?))
     };
-    match read() {
-        Some((FORMAT_FLOAT, channels @ 1.., rate, 32)) => Ok((rate, channels)),
-        Some((tag, channels, _, bits)) => Err(format!(
-            "it has {channels} channels of {bits} bits in format {tag}, not 32-bit floats"
+    let (tag, channels, rate, bits) = read().ok_or("its format is incomplete")?;
+    let encoding = match (tag, bits) {
+        (FORMAT_PCM, 16) => Some(Encoding::Pcm16),
+        (FORMAT_PCM, 24) => Some(Encoding::Pcm24),
+        (FORMAT_FLOAT, 32) => Some(Encoding::Float32),
+        _ => None,
+    };
+    match encoding {
+        Some(encoding) if channels > 0 => Ok((rate, channels, encoding)),
+        _ => Err(format!(
+            "it has {channels} channels of {bits} bits in format {tag}, \
+             not 16-bit or 24-bit whole numbers or 32-bit floats"
         )),
-        None => Err("its format is incomplete".to_owned()),
     }
 }
 
@@ -136,6 +213,24 @@ mod tests {
             wav[44..],
             [1, 0, 0, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0x80]
         );
+    }
+
+    #[test]
+    fn whole_numbers_are_read_back() {
+        for (depth, encoding) in [
+            (Depth::Sixteen, Encoding::Pcm16),
+            (Depth::TwentyFour, Encoding::Pcm24),
+        ] {
+            let full = depth.full_scale();
+            let samples = [-full, -1, 0, 1, full / 2, full - 1];
+            let wav = read(&write_pcm(44_100, 2, depth, &samples).unwrap()).unwrap();
+            assert_eq!(
+                (wav.rate, wav.channels, wav.encoding),
+                (44_100, 2, encoding)
+            );
+            let exact = samples.map(|x| x as f32 / full as f32);
+            assert_eq!(wav.samples, exact);
+        }
     }
 
     #[test]
