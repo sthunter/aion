@@ -64,8 +64,9 @@ impl Cache {
             .map_err(|e| failed(&path, &e))
     }
 
-    /// The specs of the compiled engine, if it was made from `key`.
-    pub fn load(&self, name: &str, key: &str) -> Result<Option<Specs>, Error> {
+    /// The specs and the SynthDef of the compiled engine, if it was made from
+    /// `key`.
+    pub fn load(&self, name: &str, key: &str) -> Result<Option<(Specs, Vec<u8>)>, Error> {
         let _lock = self.lock()?;
         let Ok(text) = std::fs::read(self.file(name, "specs.json")) else {
             return Ok(None);
@@ -76,17 +77,17 @@ impl Cache {
         Ok(serde_json::from_slice::<Stored<Specs>>(&text)
             .ok()
             .filter(|stored| stored.key == key && stored.synthdef == self::key(&[&synthdef]))
-            .map(|stored| stored.specs))
+            .map(|stored| (stored.specs, synthdef)))
     }
 
-    /// Replaces the compiled engine.
+    /// Replaces the compiled engine. Returns its SynthDef.
     pub fn store(
         &self,
         name: &str,
         key: &str,
         synthdef: Temporary,
         specs: &Specs,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<u8>, Error> {
         let bytes = std::fs::read(&synthdef.0).map_err(|e| failed(&synthdef.0, &e))?;
         let stored = Stored {
             key: key.to_owned(),
@@ -104,7 +105,7 @@ impl Cache {
             let path = self.file(name, extension);
             std::fs::rename(&temporary.0, &path).map_err(|e| failed(&path, &e))?;
         }
-        Ok(())
+        Ok(bytes)
     }
 
     /// A path in the cache that no other compile uses, not even in another

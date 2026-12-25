@@ -125,7 +125,7 @@ impl Levels {
 /// A live `scsynth`. Dropping it stops the sound and the process.
 pub struct Live {
     link: Arc<Mutex<Option<Link>>>,
-    loads: Sender<Load>,
+    loader: Loader,
     supervisor: Option<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
     silent: bool,
@@ -139,6 +139,10 @@ struct Link {
     pid: u32,
     port: u16,
 }
+
+/// Loads engines into the `scsynth` of a [`Live`], from any thread.
+#[derive(Clone)]
+pub struct Loader(Sender<Load>);
 
 /// An engine to load.
 struct Load {
@@ -185,7 +189,7 @@ impl Live {
             .map_err(|e| Error::new("internal", format!("could not start a thread: {e}")))?;
         let live = Self {
             link,
-            loads,
+            loader: Loader(loads),
             supervisor: Some(supervisor),
             stopping,
             silent,
@@ -194,26 +198,14 @@ impl Live {
         Ok((live, received))
     }
 
-    /// Loads a compiled SynthDef, replacing one with the same name. It is loaded
-    /// again whenever `scsynth` has to be restarted.
+    /// See [`Loader::load`].
     pub fn load(&self, engine: &str, synthdef: &[u8]) -> Result<(), Error> {
-        let (reply, answer) = channel();
-        let load = Load {
-            engine: engine.to_owned(),
-            synthdef: synthdef.to_owned(),
-            reply,
-        };
-        // Either fails if scsynth died or was given up.
-        let answer = self.loads.send(load).ok().and_then(|()| {
-            // It may be restarting.
-            answer.recv_timeout(ANSWER * 2).ok()
-        });
-        answer.unwrap_or_else(|| {
-            Err(Error::new(
-                "engine_not_loaded",
-                format!("scsynth stopped before it had loaded the engine {engine:?}"),
-            ))
-        })
+        self.loader.load(engine, synthdef)
+    }
+
+    /// Loading can take a while, so another thread may have to do it.
+    pub fn loader(&self) -> Loader {
+        self.loader.clone()
     }
 
     /// Starts a voice now and returns its node ID. `None` while `scsynth` is
@@ -243,6 +235,12 @@ impl Live {
         self.send(&bus::end(time, voice));
     }
 
+    /// Changes parameters of a voice at an OSC time. That can be the time at
+    /// which the voice starts, but not an earlier one.
+    pub fn set_at(&self, time: u64, voice: i32, params: &Params) {
+        self.send(&bus::set(time, voice, params));
+    }
+
     /// Sets the mark at an OSC time, which tells what the reports of
     /// [`Loudest`] belong to. Numbers up to 2^24 are exact.
     pub fn mark_at(&self, time: u64, number: i32) {
@@ -268,6 +266,31 @@ impl Live {
     /// Whether the hardware output is muted.
     pub fn is_silent(&self) -> bool {
         self.silent
+    }
+}
+
+impl Loader {
+    /// Loads a compiled SynthDef, replacing one with the same name: voices that
+    /// start later use it, even if they were sent before. It is loaded again
+    /// whenever `scsynth` has to be restarted.
+    pub fn load(&self, engine: &str, synthdef: &[u8]) -> Result<(), Error> {
+        let (reply, answer) = channel();
+        let load = Load {
+            engine: engine.to_owned(),
+            synthdef: synthdef.to_owned(),
+            reply,
+        };
+        // Either fails if scsynth died or was given up.
+        let answer = self.0.send(load).ok().and_then(|()| {
+            // It may be restarting.
+            answer.recv_timeout(ANSWER * 2).ok()
+        });
+        answer.unwrap_or_else(|| {
+            Err(Error::new(
+                "engine_not_loaded",
+                format!("scsynth stopped before it had loaded the engine {engine:?}"),
+            ))
+        })
     }
 }
 

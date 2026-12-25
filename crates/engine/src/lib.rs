@@ -15,6 +15,7 @@ pub mod osc;
 pub mod pattern;
 pub mod play;
 mod process;
+mod reload;
 pub mod render;
 pub mod report;
 pub mod sclang;

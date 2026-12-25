@@ -15,7 +15,7 @@ use aion_engine::export::{self, Exported, Profile};
 use aion_engine::init::{self, Initialized};
 use aion_engine::live::Preview;
 use aion_engine::pattern::Params;
-use aion_engine::play::{self, Line, Playback, Reason, Request, Start};
+use aion_engine::play::{self, Change, Line, Playback, Reason, Reload, Request, Start};
 use aion_engine::report::{Envelope, Error};
 use aion_engine::supercollider::SearchEnv;
 use clap::error::ErrorKind;
@@ -54,13 +54,18 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         profile: ProfileArg,
     },
-    /// Loop the pattern of a .js file through the speakers until Ctrl-C.
+    /// Loop the pattern of a .js file through the speakers until Ctrl-C, and
+    /// change it when a file is saved.
     Play {
         /// The .js file, from the library root.
         file: PathBuf,
-        /// Play this sound (kick, kicks-3) or batch (kicks) once instead.
+        /// Play this sound (kick, kicks-3) or batch (kicks) instead, and again
+        /// after each save.
         #[arg(long)]
         sound: Option<String>,
+        /// End after playing the sound or batch once.
+        #[arg(long, requires = "sound")]
+        once: bool,
         #[arg(long, value_enum, default_value_t)]
         preview: PreviewArg,
         /// The audio output to use instead of audio_device in aion.json.
@@ -153,6 +158,7 @@ fn main() -> ExitCode {
             Some(Command::Play {
                 file,
                 sound,
+                once,
                 preview,
                 device,
             }) => run_playback(
@@ -160,6 +166,7 @@ fn main() -> ExitCode {
                 &Request {
                     file: &file,
                     sound: sound.as_deref(),
+                    once,
                     preview: preview.into(),
                     device: device.as_deref(),
                 },
@@ -322,6 +329,7 @@ fn print_line(json: bool, line: &Line) -> bool {
             Line::Clip { over_db } => {
                 format!("clipping: {over_db:.1} dB too loud, held back by the limiter; lower amp")
             }
+            Line::Reload(reload) => show_reload(reload),
             Line::Warning(warning) => {
                 print_diagnostics(std::slice::from_ref(warning));
                 return true;
@@ -364,6 +372,19 @@ fn show_start(start: &Start) -> String {
         text.push_str(&show_pattern(pattern));
     }
     text
+}
+
+fn show_reload(reload: &Reload) -> String {
+    let what = match (reload.change, &reload.pattern) {
+        (Change::Parameter, _) => "new parameters".to_owned(),
+        (Change::Structural, Some(pattern)) => {
+            format!("new pattern from the next bar\n{}", show_pattern(pattern))
+        }
+        (Change::Structural, None) => "new sounds".to_owned(),
+        (Change::Engine, _) => format!("engine {}", reload.engines.join(", ")),
+        (Change::None, _) => "nothing to change".to_owned(),
+    };
+    format!("reloaded: {what}")
 }
 
 fn print_diagnostics(diagnostics: &[Diagnostic]) {

@@ -1,5 +1,5 @@
 // A one bar pattern with the four starter engines. Change a number, then run
-// `aion check`.
+// `aion check`. While `aion play patterns/first.js` runs, you hear each save.
 
 // sound(engine, params, options): params not given here use the engine's default.
 export const kick = sound("kick", { decay: 0.35 })

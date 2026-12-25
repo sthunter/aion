@@ -113,6 +113,16 @@ pub(super) fn release(time: u64, id: i32) -> Vec<u8> {
     bundle(time, &[ignore_errors(), message("/n_set", &gate)])
 }
 
+/// The packet that changes parameters of a voice, if it is still there. At the
+/// time that the voice starts, this comes after its start if it is sent later.
+pub(super) fn set(time: u64, id: i32, params: &Params) -> Vec<u8> {
+    let mut args = vec![Arg::Int(id)];
+    for (name, value) in params {
+        args.extend([Arg::Text(name), Arg::Float(*value as f32)]);
+    }
+    bundle(time, &[ignore_errors(), message("/n_set", &args)])
+}
+
 /// The packet that ends a voice for good, [`CUT_LIMIT`] after the time at which
 /// it was cut off. `scsynth` answers it only if the voice was still there, see
 /// [`overdue`].
