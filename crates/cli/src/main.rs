@@ -1,11 +1,12 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use aion_engine::check::{self, Checked, Inspected, InspectedSound, SoundSettings};
 use aion_engine::diagnostic::Diagnostic;
 use aion_engine::engines::{ParamSpec, Status, Warp};
+use aion_engine::init::{self, Initialized};
 use aion_engine::pattern::Params;
 use aion_engine::report::{Envelope, Error};
 use aion_engine::supercollider::SearchEnv;
@@ -27,6 +28,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Make a new library with starter engines in an empty or new directory.
+    Init { dir: PathBuf },
     /// Compile changed engines and check every sound and pattern against them.
     Check,
     /// List the engines with their parameters, and what each .js file holds.
@@ -46,6 +49,9 @@ fn main() -> ExitCode {
     match Cli::try_parse_from(args) {
         Ok(cli) => match cli.command {
             None => help(cli.json),
+            Some(Command::Init { dir }) => {
+                run(cli.json, |_, env| init::init(&dir, env), show_initialized)
+            }
             Some(Command::Check) => run(cli.json, check::check, show_checked),
             Some(Command::Inspect) => run(cli.json, check::inspect, show_inspected),
         },
@@ -113,6 +119,13 @@ fn print_diagnostics(diagnostics: &[Diagnostic]) {
     for diagnostic in diagnostics {
         let _ = writeln!(stderr, "{diagnostic}");
     }
+}
+
+fn show_initialized(initialized: &Initialized) -> String {
+    format!(
+        "ok: new library in {} for SuperCollider {}; run `aion check` in it",
+        initialized.library, initialized.sc_version
+    )
 }
 
 fn show_checked(checked: &Checked) -> String {
