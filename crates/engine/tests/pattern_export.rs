@@ -452,6 +452,36 @@ fn a_pattern_that_cannot_be_exported_writes_nothing() {
 }
 
 #[test]
+fn a_file_name_that_differs_only_in_case_keeps_the_earlier_export() {
+    let dir = pattern_library("export default pattern({ bpm: 480 }, [sound('noise').play('x')])");
+    bounce(dir.path(), ONCE);
+    let wav = dir.path().join("exports/main-pattern.wav");
+    let before = fs::read(&wav).unwrap();
+    // In a directory of its own, as `Main.js` and `main.js` can be one file.
+    fs::create_dir(dir.path().join("other")).unwrap();
+    fs::write(
+        dir.path().join("other/Main.js"),
+        "export default pattern({ bpm: 240 }, [sound('noise').play('x')])",
+    )
+    .unwrap();
+
+    let env = SearchEnv::from_process();
+    let error = export_pattern(dir.path(), &env, Path::new("other/Main.js"), ONCE).unwrap_err();
+    assert_eq!(error.code, "export_failed");
+    assert!(
+        error.message.contains("exports/main-pattern.wav exists"),
+        "{error}"
+    );
+    assert!(error.message.contains("rename other/Main.js"), "{error}");
+    assert_eq!(fs::read(&wav).unwrap(), before);
+    assert_eq!(fs::read_dir(dir.path().join("exports")).unwrap().count(), 1);
+
+    // The same name replaces it.
+    bounce(dir.path(), TWICE);
+    assert_ne!(fs::read(&wav).unwrap(), before);
+}
+
+#[test]
 fn a_silent_pattern_is_as_long_as_its_cycles() {
     let dir = pattern_library("export default pattern({ bpm: 480 }, [sound('noise').play('.')])");
     let (bounced, samples) = bounce(dir.path(), TWICE);

@@ -292,6 +292,51 @@ fn a_failure_keeps_the_earlier_export() {
 }
 
 #[test]
+fn a_name_that_differs_only_in_case_keeps_the_earlier_export() {
+    let dir = library(r#"export const hit = sound("hit")"#);
+    export_all(dir.path(), Profile::Digitakt1);
+    let before = bytes(dir.path(), "hit");
+
+    let renamed = r#"export const Hit = sound("hit", { freq: 100 })
+export const other = sound("hit")
+"#;
+    fs::write(dir.path().join("main.js"), renamed).unwrap();
+    let (exported, diagnostics) = try_export(dir.path(), None, Profile::Digitakt1).unwrap();
+    assert_eq!(exported.failed, ["Hit"]);
+    assert_eq!(exported.sounds.len(), 1);
+    let [diagnostic] = &diagnostics[..] else {
+        panic!("{diagnostics:?}");
+    };
+    assert_eq!(diagnostic.line, Some(1));
+    assert!(
+        diagnostic
+            .message
+            .starts_with("Hit: exports/hit.wav exists"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic
+            .message
+            .ends_with("rename the sound, or delete the file"),
+        "{diagnostic}"
+    );
+    assert_eq!(files(dir.path()), ["hit.wav", "other.wav"]);
+    assert_eq!(bytes(dir.path(), "hit"), before);
+}
+
+#[test]
+fn the_same_name_replaces_the_earlier_export() {
+    let dir = library(r#"export const hit = sound("hit")"#);
+    export_all(dir.path(), Profile::Digitakt1);
+    let before = bytes(dir.path(), "hit");
+    let changed = r#"export const hit = sound("hit", { freq: 100 })"#;
+    fs::write(dir.path().join("main.js"), changed).unwrap();
+    export_all(dir.path(), Profile::Digitakt1);
+    assert_eq!(files(dir.path()), ["hit.wav"]);
+    assert_ne!(bytes(dir.path(), "hit"), before);
+}
+
+#[test]
 fn a_batch_sound_exports_the_same_alone() {
     let js = r#"export const kicks = [200, 300, 400].map((freq) =>
   sound("hit", { freq, noise: 0.2 }, { seed: freq }))
