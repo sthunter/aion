@@ -70,6 +70,16 @@ const GREEDY: &str = r#"SynthDef(\greedy, { |out = 0, amp = 0, seed = 0, gate = 
 })
 "#;
 
+/// A tone and a comb of it 200 seconds long, which takes 64 MB of real-time
+/// memory. It ends after `length` seconds.
+const LONG: &str = r#"SynthDef(\long, { |out = 0, amp = 0.3, seed = 0, gate = 1, length = 1|
+	var sig = SinOsc.ar(440, 0, amp);
+	Line.kr(0, 1, length, doneAction: 2);
+	RandSeed.ir(1, seed);
+	Out.ar(out, (sig + CombN.ar(sig, 200, 200, 1)) ! 2);
+}, metadata: (specs: (amp: [0, 1], length: [0.1, 60])))
+"#;
+
 const RATE: usize = 48000;
 
 fn installation() -> Installation {
@@ -85,6 +95,7 @@ struct Defs {
     tone: Vec<u8>,
     probe: Vec<u8>,
     greedy: Vec<u8>,
+    long: Vec<u8>,
     /// For the files of a test.
     dir: TempDir,
 }
@@ -95,6 +106,7 @@ fn defs() -> Defs {
     fs::write(dir.path().join("engines/tone.scd"), TONE).unwrap();
     fs::write(dir.path().join("engines/probe.scd"), PROBE).unwrap();
     fs::write(dir.path().join("engines/greedy.scd"), GREEDY).unwrap();
+    fs::write(dir.path().join("engines/long.scd"), LONG).unwrap();
     let build = Compiler::new(dir.path(), &installation(), Limits::default()).build();
     assert_eq!(build.unwrap().diagnostics, []);
     let compiled = |name: &str| fs::read(dir.path().join(".cache").join(name)).unwrap();
@@ -102,6 +114,7 @@ fn defs() -> Defs {
         tone: compiled("tone.scsyndef"),
         probe: compiled("probe.scsyndef"),
         greedy: compiled("greedy.scsyndef"),
+        long: compiled("long.scsyndef"),
         dir,
     }
 }
@@ -570,6 +583,24 @@ fn a_voice_that_frees_its_group_affects_no_other_voice() {
     // Later voices play as well.
     live.play("tone", &tone, 0).unwrap();
     expect_voices(&live, 2);
+    assert_no_problems(live, &events);
+}
+
+/// One voice at a time. All of them together would not fit in the memory, so
+/// each also has to give back what it had.
+#[test]
+fn voices_with_a_200_second_delay_play_without_running_out_of_memory() {
+    let defs = defs();
+    let (live, events) = boot(&defs);
+    live.load("long", &defs.long).unwrap();
+    for _ in 0..6 {
+        let voice = live.play("long", &Params::new(), 0).unwrap();
+        // A unit without its memory is posted as a problem, and plays on.
+        expect(&events, |event| {
+            assert!(!matches!(event, Event::Problem(_)), "{event:?}");
+            (*event == Event::Ended(voice)).then_some(())
+        });
+    }
     assert_no_problems(live, &events);
 }
 

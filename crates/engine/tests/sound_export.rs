@@ -393,6 +393,17 @@ export const delayed = sound("delayed", {}, { duration: 0.5 })
     }
 }
 
+/// It takes 64 MB, far more than the 8 MB that `scsynth` has by default.
+#[test]
+fn a_sound_with_a_200_second_delay_is_exported() {
+    let dir = library(r#"export const a = sound("long", {}, { duration: 0.5 })"#);
+    let long = endless("long", "CombN.ar(SinOsc.ar(440), 200, 200, 1)");
+    fs::write(dir.path().join("engines/long.scd"), long).unwrap();
+    export_all(dir.path(), Profile::Digitakt1);
+    assert_eq!(files(dir.path()), ["a.wav"]);
+}
+
+/// It takes 512 MB.
 #[test]
 fn a_delay_that_does_not_fit_in_memory_is_reported_as_that() {
     let dir = library(r#"export const a = sound("huge")"#);

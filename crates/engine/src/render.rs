@@ -15,6 +15,11 @@ use crate::wav::{self, FloatWav};
 pub const RATE: u32 = 48000;
 pub const CHANNELS: u16 = 2;
 
+/// The real-time memory of `scsynth`, offline and live, for its `-m`: 256 MB,
+/// given in KB. Delay lines come out of it, and the default of 8 MB does not
+/// hold long ones.
+pub(crate) const MEMORY_KB: &str = "262144";
+
 /// The group that holds the voice, so that releasing a voice that already
 /// ended is not an error.
 const GROUP: i32 = 1;
@@ -174,6 +179,7 @@ fn run(scsynth: &Path, directory: &Path, length: f64) -> Result<String, String> 
         .args(["-N", "score.osc", "_", "raw.wav"])
         .args([&RATE.to_string(), "WAV", "float"])
         .args(["-o", &CHANNELS.to_string()])
+        .args(["-m", MEMORY_KB])
         // Do not load the SynthDefs that the user keeps for other work.
         .args(["-D", "0"])
         .current_dir(directory)
