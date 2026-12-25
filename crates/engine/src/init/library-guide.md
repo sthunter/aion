@@ -122,8 +122,9 @@ While it plays, it follows what is saved, so the user hears your edits at once:
   version that worked, until the file is fixed.
 
 With `--sound`, each save plays the sound or batch from its start, and `--once`
-ends it after the first time. A new `audio_device` in `aion.json` needs a restart.
-You can check and export while it plays.
+ends it after the first time. A new `audio_device` in `aion.json` needs a restart,
+and the option `--device <name>` of the play command uses another output without
+changing that file. You can check and export while it plays. Ctrl-C stops it.
 
 Tracks made with `midi` go to a MIDI port, such as a Digitakt on USB, together
 with a clock at the pattern's tempo, start and stop. The name of the port is
@@ -158,9 +159,11 @@ has a `type`: `start`, `sound`, `bar`, `clip`, `reload`, `warning`, `error` or
 `structural`, `engine`, or `none` when all is as it was, such as after an error.
 Once it has started, only `stop` means that it ended, not `error`.
 
-For the others, success is `{"ok": true, "result": ..., "diagnostics": [...]}`.
-Failure has a non-zero exit code and is
-`{"ok": false, "error": {"code": ..., "message": ...}, "diagnostics": [...]}`.
+For the others, success is `{"ok": true, "result": ..., "diagnostics": [...]}`
+with exit code 0. Failure is
+`{"ok": false, "error": {"code": ..., "message": ...}, "diagnostics": [...]}`
+with exit code 1, or 2 if the command line itself is wrong, where the code is
+`usage`. The play command ends with the same exit codes, and 0 after Ctrl-C.
 Each diagnostic has `file`, `line`, `message` and `severity`. If only some sounds
 of an export fail, the others are still written: it counts as a failure, but has
 a `result` too, where `failed` names the ones that are missing.

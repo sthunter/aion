@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -129,7 +130,7 @@ impl From<ProfileArg> for Profile {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().collect();
+    let mut args: Vec<_> = std::env::args_os().collect();
     // Read from the raw arguments too, so a failed parse is still reported in
     // the requested format.
     let wants_json = args
@@ -138,11 +139,20 @@ fn main() -> ExitCode {
         .take_while(|a| *a != "--")
         .any(|a| a == "--json");
     // The only option before a command is --json, which takes no value.
-    let is_play = args
+    let mut commands = args
         .iter()
+        .enumerate()
         .skip(1)
-        .find(|a| !a.as_encoded_bytes().starts_with(b"-"))
-        .is_some_and(|command| command == "play");
+        .filter(|(_, a)| !a.as_encoded_bytes().starts_with(b"-"));
+    let (first, second) = (commands.next(), commands.next());
+    let help_at = first.filter(|(_, a)| *a == "help").map(|(at, _)| at);
+    let is_play = match help_at {
+        Some(_) => second.is_some_and(|(_, a)| a == "play"),
+        None => first.is_some_and(|(_, a)| a == "play"),
+    };
+    if let Some(at) = help_at {
+        move_json_before(&mut args, at);
+    }
 
     match Cli::try_parse_from(args) {
         Ok(cli) => match cli.command {
@@ -237,6 +247,15 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Moves every `--json` after the `help` command, which is at `at`, to before
+/// it. That command takes each word after it for the name of a command.
+fn move_json_before(args: &mut Vec<OsString>, at: usize) {
+    let after = args.split_off(at + 1);
+    let (json, others): (Vec<_>, Vec<_>) = after.into_iter().partition(|a| a == "--json");
+    args.extend(others);
+    args.splice(at..at, json);
 }
 
 /// Runs a command on the library in the current directory and prints its result,

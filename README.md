@@ -1,6 +1,83 @@
 # aion
 Git-native SuperCollider synth engine, pattern player, and Digitakt sample exporter
 
+Sounds and patterns are JavaScript files, and the synths that make them
+("engines") are SuperCollider files. You set a sound's parameters, hear it change
+on save in a playing pattern, and export the ones worth keeping as Digitakt WAVs.
+All of it is plain text that you can keep in Git.
+
+## Install
+
+Aion runs on macOS, with [SuperCollider](https://supercollider.github.io) 3.14.1
+and a Rust toolchain:
+
+```sh
+brew install --cask supercollider
+cargo install --path crates/cli
+```
+
+Aion looks for SuperCollider in `sc_path` in `aion.json`, then in `AION_SC_DIR`,
+then in `PATH`, then in `/Applications/SuperCollider.app`.
+
+## Start a library
+
+```sh
+aion init my-sounds
+cd my-sounds
+aion check
+aion play patterns/first.js
+```
+
+`init` takes a new or empty directory, and writes four engines, the pattern
+`patterns/first.js`, `aion.json` and `AGENTS.md`. The last one tells you, or a
+coding agent, how to write sounds, patterns and engines.
+
+While it plays, edit `patterns/first.js` and save. A new parameter value is heard
+at once, new steps from the next bar. A mistake is reported as
+`file:line: message` and what played before goes on. In another terminal, export a
+sound as it is now, then press Ctrl-C in the first one to stop:
+
+```sh
+aion export patterns/first.js --sound kick
+```
+
+## Commands
+
+Apart from `init`, run them from the folder that holds `aion.json`; `analyze`
+needs no library.
+
+| Command | What it does |
+| --- | --- |
+| `aion init <dir>` | Make a new library |
+| `aion check` | Compile changed engines and check every sound and pattern |
+| `aion inspect` | List the engines' parameters, and what each `.js` file holds |
+| `aion export <file.js>` | Render the file's sounds to `exports/`; `--sound <name>` for one sound or batch, `--profile stereo` for 24-bit stereo |
+| `aion export <file.js> --pattern` | Render the pattern to one WAV; `--cycles <n>`, `--tail-wrap` for a loop |
+| `aion play <file.js>` | Loop the pattern until Ctrl-C; `--sound <name>`, `--once`, `--preview stereo`, `--device <name>`, `--midi <name>` |
+| `aion analyze <file.wav>` | Measure a WAV: levels, loudness, brightness, onsets and more |
+
+Only `play` uses the audio device, and the others work while it runs. Set
+`AION_SILENT=1` to play without being heard.
+
+## For programs
+
+Every command takes `--json`. All but `play` print one line:
+
+```json
+{"ok": true, "result": {}, "diagnostics": []}
+{"ok": false, "error": {"code": "check_failed", "message": "found 1 problem"}, "diagnostics": [{"file": "engines/kick.scd", "line": 16, "message": "Variable 'pitchy' not defined.", "severity": "error"}]}
+```
+
+An export in which only some sounds fail has both `error` and `result`. `play`
+prints one object per line as things happen, each with a `type`, its errors and
+help too. `AGENTS.md` in a library describes them.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | It worked; `play` ended by itself or was stopped with Ctrl-C |
+| 1 | It failed |
+| 2 | The command line was wrong (`usage`) |
+
 ## Playing a Digitakt over USB
 
 A pattern can play the Digitakt's own samples along with Aion's sounds:
