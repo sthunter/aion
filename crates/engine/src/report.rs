@@ -4,6 +4,8 @@
 //! {"ok": true,  "result": {}, "diagnostics": []}
 //! {"ok": false, "error": {"code": "...", "message": "..."}, "diagnostics": []}
 //! ```
+//!
+//! A command that did part of its work fails with a `result` as well.
 
 use serde::Serialize;
 
@@ -70,6 +72,14 @@ impl<T: Serialize> Envelope<T> {
             result: None,
             error: Some(error),
             diagnostics,
+        }
+    }
+
+    /// A failure that still got something done.
+    pub fn partial(result: T, error: Error) -> Self {
+        Self {
+            result: Some(result),
+            ..Self::failure(error)
         }
     }
 

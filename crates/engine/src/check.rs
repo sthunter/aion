@@ -226,27 +226,44 @@ fn validate(files: &[Source], build: &Build) -> Vec<Diagnostic> {
     };
     // Exports of every file come first, so that a sound with a name is
     // reported by that name.
-    for source in files {
-        let evaluation = &source.1;
+    for (file, evaluation) in files {
         let batched = evaluation.batches.iter().flat_map(|batch| &batch.sounds);
         for NamedSound { name, sound } in evaluation.sounds.iter().chain(batched) {
-            problems.check_sound(source, name, sound);
+            problems.check_sound(file, evaluation, name, sound);
         }
     }
-    for source in files {
-        let tracks = source.1.pattern.iter().flat_map(|p| &p.structure.tracks);
+    for (file, evaluation) in files {
+        let tracks = evaluation.pattern.iter().flat_map(|p| &p.structure.tracks);
         for (index, track) in tracks.enumerate() {
             let label = format!("track {}", index + 1);
-            problems.check_sound(source, &label, &track.sound);
+            problems.check_sound(file, evaluation, &label, &track.sound);
             for (step, params) in track.steps.iter().enumerate() {
                 let Some(params) = params else { continue };
                 let label = format!("{label}, step {}", step + 1);
                 let origin = track.origin.as_ref();
                 let engine = &track.sound.engine;
+                let source = (file.as_str(), evaluation);
                 problems.check_params(source, &label, engine, params, origin, "play");
             }
         }
     }
+    problems.diagnostics
+}
+
+/// Compares one sound with the specs of its engine. Does not report that the
+/// engine does not compile.
+pub(crate) fn check_sound(
+    file: &str,
+    evaluation: &Evaluation,
+    build: &Build,
+    named: &NamedSound,
+) -> Vec<Diagnostic> {
+    let mut problems = Problems {
+        build,
+        seen: HashSet::new(),
+        diagnostics: Vec::new(),
+    };
+    problems.check_sound(file, evaluation, &named.name, &named.sound);
     problems.diagnostics
 }
 
@@ -259,7 +276,8 @@ struct Problems<'a> {
 }
 
 impl<'a> Problems<'a> {
-    fn check_sound(&mut self, source: &'a Source, label: &str, sound: &'a Sound) {
+    fn check_sound(&mut self, file: &str, evaluation: &Evaluation, label: &str, sound: &'a Sound) {
+        let source = (file, evaluation);
         let origin = sound.origin.as_ref();
         let engines = &self.build.engines;
         if engines.iter().any(|engine| *engine.name == *sound.engine) {
@@ -281,7 +299,7 @@ impl<'a> Problems<'a> {
 
     fn check_params(
         &mut self,
-        source: &'a Source,
+        source: (&str, &Evaluation),
         label: &str,
         engine: &str,
         params: &Params,
@@ -318,7 +336,7 @@ impl<'a> Problems<'a> {
 
     fn add(
         &mut self,
-        (file, evaluation): &Source,
+        (file, evaluation): (&str, &Evaluation),
         label: &str,
         problem: String,
         origin: Option<&'a Origin>,
