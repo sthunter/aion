@@ -5,6 +5,7 @@ mod bounce;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -240,6 +241,16 @@ impl Job<'_> {
         let NamedSound { name, sound } = named;
         let fail = |message: String| self.problem(named, message);
 
+        let file_name = format!("{name}.wav");
+        let twin = case_twin(self.root, &file_name)
+            .map_err(|e| fail(format!("could not read {DIRECTORY}/: {e}")))?;
+        if let Some(twin) = twin {
+            return Err(fail(format!(
+                "{DIRECTORY}/{twin} exists, and its name differs from {file_name} only in upper \
+                 and lower case; rename the sound, or delete the file"
+            )));
+        }
+
         let release = sound.duration;
         if let Some(duration) = release.filter(|duration| *duration > MAX_DURATION) {
             return Err(fail(format!(
@@ -319,7 +330,7 @@ impl Job<'_> {
             ));
         }
 
-        let path = Path::new(DIRECTORY).join(format!("{name}.wav"));
+        let path = Path::new(DIRECTORY).join(file_name);
         wav::write_pcm(RATE, count as u16, depth, &mastered.samples)
             .and_then(|bytes| replace(&self.root.join(&path), &bytes).map_err(|e| e.to_string()))
             .map_err(|e| self.problem(named, format!("could not write {}: {e}", path.display())))?;
@@ -393,6 +404,26 @@ fn fold_down(channels: &master::Channels, warnings: &mut Vec<String>) -> master:
         ));
     }
     mono
+}
+
+/// The WAV in `exports/` whose name differs from `file_name` only in upper and
+/// lower case. On most Macs the two are one file, so writing one would replace
+/// the other.
+fn case_twin(root: &Path, file_name: &str) -> io::Result<Option<String>> {
+    let entries = match fs::read_dir(root.join(DIRECTORY)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let wanted = file_name.to_lowercase();
+    for entry in entries {
+        let found = entry?.file_name();
+        let found = found.to_string_lossy();
+        if found != file_name && found.to_lowercase() == wanted {
+            return Ok(Some(found.into_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// Writes under a temporary name first, so that a reader never sees half a

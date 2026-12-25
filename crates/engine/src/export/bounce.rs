@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Serialize;
 
-use super::{CAP_SECONDS, DIRECTORY, Profile, fold_down, replace, target_level};
+use super::{CAP_SECONDS, DIRECTORY, Profile, case_twin, fold_down, replace, target_level};
 use crate::check::{self, InspectedPattern};
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
@@ -80,6 +80,23 @@ pub fn export_pattern(
         );
         return Err(Error::new("no_pattern", message));
     };
+
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    let file_name = format!("{name}-pattern.wav");
+    let path = Path::new(DIRECTORY).join(&file_name);
+    let unwritable = |message: String| {
+        let message = format!("could not write {}: {message}", path.display());
+        Error::new("export_unwritable", message)
+    };
+    let twin = case_twin(root, &file_name).map_err(|e| unwritable(e.to_string()))?;
+    if let Some(twin) = twin {
+        let message = format!(
+            "could not export the pattern of {label}: {DIRECTORY}/{twin} exists, and its name \
+             differs from {file_name} only in upper and lower case; rename {label}, or delete \
+             {DIRECTORY}/{twin}"
+        );
+        return Err(Error::new("export_failed", message));
+    }
 
     let cycle_seconds = pattern.structure.cycle_seconds();
     let seconds = f64::from(bounce.cycles) * cycle_seconds;
@@ -203,12 +220,6 @@ pub fn export_pattern(
         ));
     }
 
-    let name = file.file_stem().unwrap_or_default().to_string_lossy();
-    let path = Path::new(DIRECTORY).join(format!("{name}-pattern.wav"));
-    let unwritable = |message: String| {
-        let message = format!("could not write {}: {message}", path.display());
-        Error::new("export_unwritable", message)
-    };
     fs::create_dir_all(root.join(DIRECTORY)).map_err(|e| unwritable(e.to_string()))?;
     let bytes = wav::write_pcm(RATE, count, depth, &mastered.samples).map_err(unwritable)?;
     replace(&root.join(&path), &bytes).map_err(|e| unwritable(e.to_string()))?;

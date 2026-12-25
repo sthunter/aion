@@ -102,6 +102,37 @@ fn a_failed_sound_fails_the_command_but_not_the_others() {
 }
 
 #[test]
+fn a_name_that_differs_only_in_case_fails_the_command() {
+    let dir = library(r#"export default pattern({ bpm: 480 }, [sound("tone").play("x")])"#);
+    fs::create_dir(dir.path().join("exports")).unwrap();
+    for name in ["Low.wav", "Main-pattern.wav"] {
+        fs::write(dir.path().join("exports").join(name), "kept").unwrap();
+    }
+
+    let output = aion(dir.path(), &["export", "main.js", "--pattern", "--json"]);
+    let value = json_of(&output);
+    assert_eq!(output.status.code(), Some(1), "{value}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["code"], "export_failed");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("exports/Main-pattern.wav"), "{message}");
+
+    let js = r#"export const low = sound("tone")"#;
+    fs::write(dir.path().join("main.js"), js).unwrap();
+    let output = aion(dir.path(), &["export", "main.js", "--json"]);
+    let value = json_of(&output);
+    assert_eq!(output.status.code(), Some(1), "{value}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["result"]["failed"], json!(["low"]));
+    let message = value["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(message.contains("exports/Low.wav"), "{message}");
+    for name in ["Low.wav", "Main-pattern.wav"] {
+        let bytes = fs::read(dir.path().join("exports").join(name)).unwrap();
+        assert_eq!(bytes, b"kept", "{name}");
+    }
+}
+
+#[test]
 fn an_unknown_profile_is_refused() {
     let dir = library("");
     let args = ["export", "main.js", "--profile", "mp3", "--json"];
