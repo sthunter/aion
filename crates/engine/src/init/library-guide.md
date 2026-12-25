@@ -10,7 +10,7 @@ aion.json          the pinned SuperCollider version
 engines/*.scd      one engine per file: kick, snare, hat, bass
 patterns/*.js      sounds, batches of sounds, and patterns
 .cache/            compiled engines (ignored by Git, safe to delete)
-exports/           ignored by Git
+exports/           exported WAVs (ignored by Git)
 ```
 
 ## The loop
@@ -33,21 +33,48 @@ Run these from the folder that holds `aion.json`.
    aion inspect
    ```
 
+5. Export a file's sounds as WAVs. This makes no sound. Each sound becomes
+   `exports/<sound>.wav`, replacing the file of an earlier export:
+
+   ```sh
+   aion export patterns/first.js
+   ```
+
+6. Read what it reports for each sound: the length, the peak and any warnings,
+   such as a sound that never ends or one that cancels out in mono.
+
+Name one sound (`kick`, `kicks-3`) or a whole batch (`kicks`) to export only
+that. The default profile, `digitakt-1`, is 16-bit mono; `stereo` is 24-bit
+stereo:
+
+```sh
+aion export patterns/first.js --sound kick
+aion export patterns/first.js --sound kick --profile stereo
+```
+
+Exports are normalized to `headroom_dbfs` in `aion.json`, -0.5 unless set, so
+`amp` does not change how loud a WAV is. The end is cut where the sound stays
+below -60 dBFS, at the latest 10 seconds after its release, or after its start
+if it has no `duration`.
+
 Add `--json` to read the result as a program. It prints one line:
 
 ```sh
 aion check --json
 aion inspect --json
+aion export patterns/first.js --json
 ```
 
 Success is `{"ok": true, "result": ..., "diagnostics": [...]}`. Failure has a
 non-zero exit code and is
 `{"ok": false, "error": {"code": ..., "message": ...}, "diagnostics": [...]}`.
-Each diagnostic has `file`, `line`, `message` and `severity`.
+Each diagnostic has `file`, `line`, `message` and `severity`. If only some sounds
+of an export fail, the others are still written: it counts as a failure, but has
+a `result` too, where `failed` names the ones that are missing.
 
-A passing check means the library is well formed. It does not tell you what
-anything sounds like, and Aion cannot play or render sounds yet, so do not claim
-to know how one sounds.
+A passing check means the library is well formed, and an export without warnings
+means that the WAV is usable. Neither tells you what anything sounds like, so do
+not claim to know how a sound sounds.
 
 ## Engine contract
 
@@ -69,7 +96,9 @@ Keep these too, though `aion check` cannot test them:
 - When `gate` goes to 0, fade out in 5 ms and free the voice:
   `EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2)`.
 - End without the gate as well: some envelope has `doneAction: 2`, and it is the
-  longest one. A sound with no `duration` rings until the engine ends it.
+  longest one. A sound with no `duration` rings until the engine ends it, and
+  its export warns if that takes over 10 seconds.
+- Keep left and right alike enough to survive in mono, which is their average.
 - With `\exp`, keep both ends of the range above 0.
 
 ### How to write an engine

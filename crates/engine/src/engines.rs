@@ -231,6 +231,12 @@ impl Compiler {
     }
 }
 
+/// Where the compiled SynthDef of an engine is.
+pub(crate) fn synthdef_path(root: &Path, engine: &str) -> PathBuf {
+    let file = format!("{engine}.scsyndef");
+    root.join(CACHE_DIRECTORY).join(file)
+}
+
 /// The path of each engine from the library root, sorted.
 fn engine_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
     let directory = root.join(DIRECTORY);

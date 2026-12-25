@@ -63,6 +63,15 @@ pub struct Structure {
     pub tracks: Vec<Track>,
 }
 
+impl Sound {
+    /// The seed to play the sound with outside a pattern. It is that of a hit
+    /// on the first step of the first track of a pattern with seed 0. There are
+    /// no cycles here for `vary` to count.
+    pub fn synth_seed(&self) -> u32 {
+        base_seed(0, self.seed, 0, 0)
+    }
+}
+
 /// One evaluated pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pattern {
@@ -181,7 +190,7 @@ fn base_seed(pattern: i64, sound: i64, track: usize, step: u32) -> u32 {
     (hash % u64::from(SYNTH_SEED_LIMIT)) as u32
 }
 
-fn splitmix64(value: u64) -> u64 {
+pub(crate) fn splitmix64(value: u64) -> u64 {
     let mut z = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

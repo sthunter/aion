@@ -6,12 +6,13 @@ use std::process::ExitCode;
 use aion_engine::check::{self, Checked, Inspected, InspectedSound, SoundSettings};
 use aion_engine::diagnostic::Diagnostic;
 use aion_engine::engines::{ParamSpec, Status, Warp};
+use aion_engine::export::{self, Exported, Profile};
 use aion_engine::init::{self, Initialized};
 use aion_engine::pattern::Params;
 use aion_engine::report::{Envelope, Error};
 use aion_engine::supercollider::SearchEnv;
 use clap::error::ErrorKind;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 /// Make Digitakt samples and patterns from JavaScript, with SuperCollider.
@@ -34,6 +35,35 @@ enum Command {
     Check,
     /// List the engines with their parameters, and what each .js file holds.
     Inspect,
+    /// Render sounds of a .js file to WAV files in exports/.
+    Export {
+        /// The .js file, from the library root.
+        file: PathBuf,
+        /// Only this sound (kick, kicks-3) or batch (kicks).
+        #[arg(long)]
+        sound: Option<String>,
+        #[arg(long, value_enum, default_value_t)]
+        profile: ProfileArg,
+    },
+}
+
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum ProfileArg {
+    /// 48 kHz, 16-bit, mono.
+    #[default]
+    #[value(name = "digitakt-1")]
+    Digitakt1,
+    /// 48 kHz, 24-bit, stereo.
+    Stereo,
+}
+
+impl From<ProfileArg> for Profile {
+    fn from(profile: ProfileArg) -> Self {
+        match profile {
+            ProfileArg::Digitakt1 => Profile::Digitakt1,
+            ProfileArg::Stereo => Profile::Stereo,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -54,6 +84,16 @@ fn main() -> ExitCode {
             }
             Some(Command::Check) => run(cli.json, check::check, show_checked),
             Some(Command::Inspect) => run(cli.json, check::inspect, show_inspected),
+            Some(Command::Export {
+                file,
+                sound,
+                profile,
+            }) => run_partly(
+                cli.json,
+                |root, env| export::export(root, env, &file, sound.as_deref(), profile.into()),
+                show_exported,
+                export_failure,
+            ),
         },
         Err(e) if e.kind() == ErrorKind::DisplayHelp => {
             if wants_json {
@@ -88,6 +128,17 @@ fn run<T: Serialize>(
     command: impl FnOnce(&Path, &SearchEnv) -> Result<(T, Vec<Diagnostic>), Error>,
     show: impl FnOnce(&T) -> String,
 ) -> ExitCode {
+    run_partly(json, command, show, |_| None)
+}
+
+/// Like [`run`] for a command that can fail in part. `failure` gives the error
+/// for such a result.
+fn run_partly<T: Serialize>(
+    json: bool,
+    command: impl FnOnce(&Path, &SearchEnv) -> Result<(T, Vec<Diagnostic>), Error>,
+    show: impl FnOnce(&T) -> String,
+    failure: impl FnOnce(&T) -> Option<Error>,
+) -> ExitCode {
     let result = std::env::current_dir()
         .map_err(|e| {
             let message = format!("could not find the current directory: {e}");
@@ -95,12 +146,32 @@ fn run<T: Serialize>(
         })
         .and_then(|root| command(&root, &SearchEnv::from_process()));
     match result {
-        Ok((result, diagnostics)) if json => {
-            print(&Envelope::success(result, diagnostics).to_json())
-        }
         Ok((result, diagnostics)) => {
+            let error = failure(&result);
+            if json {
+                return match error {
+                    None => print(&Envelope::success(result, diagnostics).to_json()),
+                    Some(mut error) => {
+                        error.diagnostics = diagnostics;
+                        let _ = print(&Envelope::partial(result, error).to_json());
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             print_diagnostics(&diagnostics);
-            print(show(&result).trim_end())
+            let text = show(&result);
+            let printed = if text.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                print(text.trim_end())
+            };
+            match error {
+                None => printed,
+                Some(error) => {
+                    let _ = writeln!(std::io::stderr(), "aion: {error}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Err(error) => {
             if json {
@@ -185,6 +256,46 @@ fn show_inspected(inspected: &Inspected) -> String {
         }
     }
     text
+}
+
+// Writing to a string cannot fail.
+fn show_exported(exported: &Exported) -> String {
+    let level = |level: Option<f64>| match level {
+        Some(level) => format!("{level:.1} dBFS"),
+        None => "silent".to_owned(),
+    };
+    let mut text = String::new();
+    for sound in &exported.sounds {
+        let _ = writeln!(
+            text,
+            "{}: {} {{ {} }}, seed {}, {:.3} s, peak {} (rendered at {}), SuperCollider {}",
+            sound.path,
+            sound.engine,
+            show_params(&sound.params),
+            sound.seed,
+            sound.duration,
+            level(sound.peak_dbfs),
+            level(sound.rendered_peak_dbfs),
+            sound.sc_version,
+        );
+        for warning in &sound.warnings {
+            let _ = writeln!(text, "  warning: {warning}");
+        }
+    }
+    text
+}
+
+fn export_failure(exported: &Exported) -> Option<Error> {
+    if exported.failed.is_empty() {
+        return None;
+    }
+    let total = exported.failed.len() + exported.sounds.len();
+    let message = format!(
+        "could not export {} of {total} sounds: {}",
+        exported.failed.len(),
+        exported.failed.join(", ")
+    );
+    Some(Error::new("export_failed", message))
 }
 
 fn show_spec(spec: &ParamSpec) -> String {
