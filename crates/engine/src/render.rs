@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::live::bus::CUT_LIMIT;
 use crate::osc::{self, Arg, message};
 use crate::pattern::Params;
 use crate::process::Scratch;
@@ -18,6 +19,8 @@ pub const CHANNELS: u16 = 2;
 /// ended is not an error.
 const GROUP: i32 = 1;
 const VOICE: i32 = 1000;
+/// Where a new node goes, after another one.
+const AFTER: i32 = 3;
 
 /// `scsynth` works in blocks of this many frames.
 const BLOCK: usize = 64;
@@ -55,10 +58,86 @@ pub struct Rendered {
 pub fn render(scsynth: &Path, voice: &Voice) -> Result<Rendered, String> {
     let directory =
         Scratch::new("render").map_err(|e| format!("could not make a temporary folder: {e}"))?;
+    let (samples, posted) = play(scsynth, &directory, &score(voice), voice.length)?;
+    // The tree is the last thing that the score asks for.
+    let tree = trees(&posted)
+        .last()
+        .ok_or("scsynth did not play the score to its end")?;
+    let running = holds_voice(tree, voice.engine);
+    Ok(Rendered { samples, running })
+}
+
+/// One voice of a pattern, cut off after `cut` seconds as the preview does it:
+/// its gate goes to 0, and it is freed [`CUT_LIMIT`] later if it is still there.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Hit {
+    /// Interleaved as in [`Rendered`], and exactly `length` long.
+    pub samples: Vec<f32>,
+    /// Whether it still ran when it was cut off.
+    pub sounding_at_cut: bool,
+    /// Whether it had to be freed, as it did not end by itself after the cut.
+    pub overdue: bool,
+    /// Whether it was still running at the end, without having been cut off.
+    pub running: bool,
+}
+
+/// How much of a voice has to be rendered after its cut: [`CUT_LIMIT`], and a
+/// block to start the cut on.
+pub(crate) const CUT_ROOM: usize = CUT_LIMIT.as_millis() as usize * RATE as usize / 1000 + BLOCK;
+
+/// Like [`render`], in a group of its own as a live voice, so that an engine
+/// that frees its group still renders. `cut` is left out if there is not
+/// [`CUT_ROOM`] after it within `voice.length`. Everything is freed at the end,
+/// as `scsynth` 3.14.1 crashes if some units still run when it ends.
+pub(crate) fn render_hit(scsynth: &Path, voice: &Voice, cut: Option<f64>) -> Result<Hit, String> {
+    let directory =
+        Scratch::new("render").map_err(|e| format!("could not make a temporary folder: {e}"))?;
+    // Half a frame, so that the sum of two lengths cannot round to too much.
+    let room = voice.length + 0.5 / f64::from(RATE);
+    let cut = cut.filter(|cut| cut + seconds(CUT_ROOM) <= room);
+    // `scsynth` can leave out the last block, and everything is freed after the
+    // last look at the voice, so it renders a little more.
+    let length = voice.length + seconds(3 * BLOCK);
+    let score = hit_score(voice, cut, length);
+    let (mut samples, posted) = play(scsynth, &directory, &score, length)?;
+    let frames = (voice.length * f64::from(RATE)).round() as usize;
+    samples.resize(frames * usize::from(CHANNELS), 0.0);
+
+    let trees: Vec<_> = trees(&posted).collect();
+    let asked = if cut.is_some() { 3 } else { 1 };
+    if trees.len() != asked {
+        return Err("scsynth did not play the score to its end".to_owned());
+    }
+    let holds = |tree: &str| holds_voice(tree, voice.engine);
+    Ok(Hit {
+        samples,
+        sounding_at_cut: cut.is_some() && holds(trees[0]),
+        overdue: cut.is_some() && holds(trees[1]),
+        running: cut.is_none() && holds(trees[asked - 1]),
+    })
+}
+
+/// What `scsynth` printed for each request for the node tree.
+fn trees(posted: &str) -> impl Iterator<Item = &str> {
+    posted.split("NODE TREE").skip(1)
+}
+
+fn holds_voice(tree: &str, engine: &str) -> bool {
+    let voice = format!("{VOICE} {engine}");
+    tree.lines().any(|line| line.trim() == voice)
+}
+
+/// Runs the score, and returns what was rendered in the first `length` seconds
+/// and what `scsynth` printed.
+fn play(
+    scsynth: &Path,
+    directory: &Scratch,
+    score: &[u8],
+    length: f64,
+) -> Result<(Vec<f32>, String), String> {
     let path = |name: &str| directory.0.join(name);
-    fs::write(path("score.osc"), score(voice))
-        .map_err(|e| format!("could not write the score: {e}"))?;
-    let posted = run(scsynth, &directory.0, voice.length)?;
+    fs::write(path("score.osc"), score).map_err(|e| format!("could not write the score: {e}"))?;
+    let posted = run(scsynth, &directory.0, length)?;
     if let Some(problem) = problem(&posted) {
         return Err(format!("scsynth reported: {problem}"));
     }
@@ -76,22 +155,14 @@ pub fn render(scsynth: &Path, voice: &Voice) -> Result<Rendered, String> {
         )));
     }
     let frames = samples.len() / usize::from(CHANNELS);
-    let asked = (voice.length * f64::from(RATE)).round() as usize;
+    let asked = (length * f64::from(RATE)).round() as usize;
     // A full disk ends the file early without failing the render.
     if frames + 2 * BLOCK < asked {
         return Err(unreadable(format!("it holds only {frames} frames")));
     }
     // It ends with a whole block.
     samples.truncate(asked * usize::from(CHANNELS));
-    // The tree is the last thing that the score asks for.
-    let voice_line = format!("{VOICE} {}", voice.engine);
-    let running = posted
-        .rsplit_once("NODE TREE")
-        .ok_or("scsynth did not play the score to its end")?
-        .1
-        .lines()
-        .any(|line| line.trim() == voice_line);
-    Ok(Rendered { samples, running })
+    Ok((samples, posted))
 }
 
 /// Runs `scsynth` on the score in `directory` and returns what it printed.
@@ -192,6 +263,78 @@ pub(crate) fn start_voice(
     message("/s_new", &args)
 }
 
+/// Turns off error messages for the rest of a bundle.
+pub(crate) fn ignore_errors() -> Vec<u8> {
+    message("/error", &[Arg::Int(-1)])
+}
+
+/// The messages that start a voice in `group`, and then give it a group of its
+/// own with the node ID after its own. An engine can free or pause the nodes
+/// around it when it ends, or free its whole group, and this way that never
+/// reaches another voice or `group`.
+pub(crate) fn voice_in_own_group(
+    engine: &str,
+    id: i32,
+    group: i32,
+    out: i32,
+    seed: u32,
+    params: &Params,
+) -> [Vec<u8>; 4] {
+    let own = id + 1;
+    [
+        start_voice(engine, id, group, out, seed, params),
+        // The group comes second, so that a voice that did not start leaves no
+        // group behind. Only the failure of the voice is worth reporting.
+        ignore_errors(),
+        message("/g_new", &[Arg::Int(own), Arg::Int(AFTER), Arg::Int(id)]),
+        message("/g_head", &[Arg::Int(own), Arg::Int(id)]),
+    ]
+}
+
+fn seconds(frames: usize) -> f64 {
+    frames as f64 / f64::from(RATE)
+}
+
+/// The score of a [`Hit`]. `scsynth` looks at the tree after the whole bundle
+/// that asks for it, so each look comes a block before what frees the voice.
+fn hit_score(voice: &Voice, cut: Option<f64>, end: f64) -> Vec<u8> {
+    let start = voice_in_own_group(voice.engine, VOICE, GROUP, 0, voice.seed, voice.params);
+    let group = [Arg::Int(GROUP), Arg::Int(0), Arg::Int(0)];
+    let tree = message("/g_dumpTree", &[Arg::Int(GROUP), Arg::Int(0)]);
+    let gate = message(
+        "/n_set",
+        &[Arg::Int(VOICE), Arg::Text("gate"), Arg::Float(0.0)],
+    );
+    let mut score = [
+        bundle(0.0, message("/d_recv", &[Arg::Blob(voice.synthdef)])),
+        bundle(0.0, message("/g_new", &group)),
+        entry(0.0, &start),
+    ]
+    .concat();
+    // `scsynth` changes a gate at the start of a block. The next one after the
+    // cut, so that the voice does not fade before the hit that cuts it.
+    let cut = cut.map(|cut| {
+        let frame = (cut * f64::from(RATE)).round() as usize;
+        seconds(frame.next_multiple_of(BLOCK)) + seconds(1) / 2.0
+    });
+    // A release that comes before the cut still counts.
+    let limit = cut.unwrap_or(voice.length);
+    if let Some(time) = voice.release.filter(|release| *release < limit) {
+        score.extend(entry(time, &[ignore_errors(), gate.clone()]));
+    }
+    if let Some(time) = cut {
+        score.extend(entry(time, &[tree.clone(), ignore_errors(), gate]));
+        let free = time + CUT_LIMIT.as_secs_f64();
+        score.extend(entry(free - seconds(BLOCK), std::slice::from_ref(&tree)));
+        let message = message("/n_free", &[Arg::Int(VOICE)]);
+        score.extend(entry(free, &[ignore_errors(), message]));
+    }
+    score.extend(entry(end - seconds(2 * BLOCK), &[tree]));
+    let free_all = message("/g_freeAll", &[Arg::Int(GROUP)]);
+    score.extend(entry(end, &[free_all]));
+    score
+}
+
 fn score(voice: &Voice) -> Vec<u8> {
     let start = start_voice(voice.engine, VOICE, GROUP, 0, voice.seed, voice.params);
     let mut score = [
@@ -216,8 +359,13 @@ fn score(voice: &Voice) -> Vec<u8> {
 
 /// One entry of a score: a bundle of one message, after its size.
 fn bundle(seconds: f64, message: Vec<u8>) -> Vec<u8> {
+    entry(seconds, &[message])
+}
+
+/// Like [`bundle`], with any number of messages.
+fn entry(seconds: f64, messages: &[Vec<u8>]) -> Vec<u8> {
     let time = (seconds * (1u64 << 32) as f64) as u64;
-    let body = osc::bundle(time, &[message]);
+    let body = osc::bundle(time, messages);
     let mut entry = (body.len() as i32).to_be_bytes().to_vec();
     entry.extend(body);
     entry

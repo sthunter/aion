@@ -11,7 +11,7 @@ use aion_engine::check::{
 };
 use aion_engine::diagnostic::Diagnostic;
 use aion_engine::engines::{ParamSpec, Status, Warp};
-use aion_engine::export::{self, Exported, Profile};
+use aion_engine::export::{self, Bounce, Bounced, Exported, Profile};
 use aion_engine::init::{self, Initialized};
 use aion_engine::live::Preview;
 use aion_engine::pattern::Params;
@@ -44,7 +44,7 @@ enum Command {
     Check,
     /// List the engines with their parameters, and what each .js file holds.
     Inspect,
-    /// Render sounds of a .js file to WAV files in exports/.
+    /// Render sounds of a .js file, or its pattern, to WAV files in exports/.
     Export {
         /// The .js file, from the library root.
         file: PathBuf,
@@ -53,6 +53,15 @@ enum Command {
         sound: Option<String>,
         #[arg(long, value_enum, default_value_t)]
         profile: ProfileArg,
+        /// Export the pattern as one WAV: its cycles and what rings on.
+        #[arg(long, conflicts_with = "sound")]
+        pattern: bool,
+        /// How many cycles of the pattern, 1 if not given.
+        #[arg(long, requires = "pattern", value_parser = clap::value_parser!(u32).range(1..))]
+        cycles: Option<u32>,
+        /// Make a loop as long as the cycles, with the tail added to its start.
+        #[arg(long, requires = "pattern")]
+        tail_wrap: bool,
     },
     /// Loop the pattern of a .js file through the speakers until Ctrl-C, and
     /// change it when a file is saved.
@@ -147,8 +156,28 @@ fn main() -> ExitCode {
             ),
             Some(Command::Export {
                 file,
+                profile,
+                pattern: true,
+                cycles,
+                tail_wrap,
+                ..
+            }) => run(
+                cli.json,
+                |root, env| {
+                    let bounce = Bounce {
+                        cycles: cycles.unwrap_or(1),
+                        tail_wrap,
+                        profile: profile.into(),
+                    };
+                    export::export_pattern(root, env, &file, bounce)
+                },
+                show_bounced,
+            ),
+            Some(Command::Export {
+                file,
                 sound,
                 profile,
+                ..
             }) => run_partly(
                 cli.json,
                 |root, env| export::export(root, env, &file, sound.as_deref(), profile.into()),
@@ -461,6 +490,30 @@ fn show_pattern(pattern: &InspectedPattern) -> String {
                 let _ = writeln!(text, "      step {}: {}", step + 1, show_params(params));
             }
         }
+    }
+    text
+}
+
+// Writing to a string cannot fail.
+fn show_bounced(bounced: &Bounced) -> String {
+    let level = match bounced.peak_dbfs {
+        Some(level) => format!("{level:.1} dBFS"),
+        None => "silent".to_owned(),
+    };
+    let mut text = format!(
+        "{}: cycles {}{}, {:.3} s, peak {level}, SuperCollider {}\n",
+        bounced.path,
+        bounced.cycles,
+        if bounced.tail_wrap {
+            ", tail wrapped"
+        } else {
+            ""
+        },
+        bounced.duration,
+        bounced.sc_version,
+    );
+    for warning in &bounced.warnings {
+        let _ = writeln!(text, "  warning: {warning}");
     }
     text
 }

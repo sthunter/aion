@@ -1,6 +1,8 @@
 //! What `aion export` does: render named sounds offline and write each one as
 //! a WAV in `exports/`.
 
+mod bounce;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +21,8 @@ use crate::report::Error;
 use crate::sclang::Limits;
 use crate::supercollider::{self, SearchEnv};
 use crate::wav::{self, Depth};
+
+pub use bounce::{Bounce, Bounced, export_pattern};
 
 pub const DIRECTORY: &str = "exports";
 
@@ -284,19 +288,7 @@ impl Job<'_> {
         let mut channels = master::split(&rendered.samples, usize::from(render::CHANNELS));
         let rendered_peak = master::peak(&channels);
         if self.profile == Profile::Digitakt1 {
-            let (mono, loss) = master::fold_down(&channels);
-            channels = mono;
-            if let Some(loss) = loss {
-                let lost = if loss < 100.0 {
-                    format!("{loss:.1} dB of the sound is")
-                } else {
-                    "the whole sound is".to_owned()
-                };
-                warnings.push(format!(
-                    "phase loss: the left and right channels cancel each other out, and {lost} \
-                     lost in mono; make them more alike, or use --profile stereo"
-                ));
-            }
+            channels = fold_down(&channels, &mut warnings);
         }
         let count = channels.len();
         let depth = self.profile.depth();
@@ -384,6 +376,23 @@ impl Job<'_> {
             None => diagnostic.in_file(&self.file),
         }
     }
+}
+
+/// The mono of a Digitakt, with a warning if that loses too much.
+fn fold_down(channels: &master::Channels, warnings: &mut Vec<String>) -> master::Channels {
+    let (mono, loss) = master::fold_down(channels);
+    if let Some(loss) = loss {
+        let lost = if loss < 100.0 {
+            format!("{loss:.1} dB of the sound is")
+        } else {
+            "the whole sound is".to_owned()
+        };
+        warnings.push(format!(
+            "phase loss: the left and right channels cancel each other out, and {lost} lost in \
+             mono; make them more alike, or use --profile stereo"
+        ));
+    }
+    mono
 }
 
 /// Writes under a temporary name first, so that a reader never sees half a
