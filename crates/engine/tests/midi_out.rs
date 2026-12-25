@@ -8,7 +8,7 @@ use std::fs;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aion_engine::live::Preview;
 use aion_engine::osc;
@@ -19,20 +19,74 @@ use common::*;
 use coremidi::{Client, VirtualDestination};
 use tempfile::TempDir;
 
-/// How far from its time a message may arrive, in seconds.
+/// How far from its time a message may be asked for, in seconds.
 const TOLERANCE: f64 = 0.002;
+
+/// How long after its time a message may arrive, in seconds. It arrives that
+/// late if it was handed to CoreMIDI after its time, or if this program does not
+/// get to run, so there is room for a busy machine.
+const LATE: f64 = 0.05;
+
+/// How long to keep asking CoreMIDI for a client that it refuses.
+const REFUSED: Duration = Duration::from_secs(10);
 
 const CLOCK: &[u8] = &[0xf8];
 const START: &[u8] = &[0xfa];
 const STOP: &[u8] = &[0xfc];
 
-/// A message, and the OSC time at which it arrived.
+/// A message, and the OSC time that CoreMIDI was asked to send it at. When it
+/// arrives depends on what else the machine does, but this does not.
 type Received = (u64, Vec<u8>);
+
+// From the C library, which the standard library already links.
+unsafe extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
+}
+
+/// The OSC time that is now, and the one that a packet's timestamp stands for,
+/// which is in ticks of the host clock.
+fn now_and_time_of(timestamp: u64) -> (u64, u64) {
+    let mut timebase = [1, 1];
+    // SAFETY: it only writes to `timebase`, a numerator and a denominator.
+    unsafe { mach_timebase_info(&mut timebase) };
+    let [numerator, denominator] = timebase.map(i128::from);
+    // SAFETY: it has no conditions.
+    let host_now = || unsafe { mach_absolute_time() };
+    // This thread can be interrupted between the clocks, so the reading that
+    // took the least time counts.
+    let readings = (0..4).map(|_| {
+        let before = host_now();
+        let now = osc::now();
+        let took = host_now() - before;
+        (took, now, before + took / 2)
+    });
+    let (_, now, host) = readings.min().unwrap();
+    let nanos = (i128::from(timestamp) - i128::from(host)) * numerator / denominator;
+    let time = now.wrapping_add_signed(((nanos << 32) / 1_000_000_000) as i64);
+    (now, time)
+}
+
+/// A client of CoreMIDI, which can refuse one for a while.
+fn client(name: &str) -> Client {
+    let deadline = Instant::now() + REFUSED;
+    loop {
+        match Client::new(name) {
+            Ok(client) => return client,
+            Err(status) => assert!(
+                Instant::now() < deadline,
+                "CoreMIDI still refused a client after {REFUSED:?}: error {status}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 /// A MIDI port that writes down what it gets.
 struct Port {
     name: String,
-    log: Arc<Mutex<Vec<Received>>>,
+    /// Each message, and the OSC time at which it arrived.
+    log: Arc<Mutex<Vec<(Received, u64)>>>,
     _port: VirtualDestination,
     _client: Client,
 }
@@ -43,17 +97,17 @@ impl Port {
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
         let name = format!("aion-test-{}-{count}", std::process::id());
         let log = Arc::new(Mutex::new(Vec::new()));
-        let client = Client::new(&name).unwrap();
+        let client = client(&name);
         let received = log.clone();
         let port = client.virtual_destination(&name, move |packets| {
-            let at = osc::now();
             let mut log = received.lock().unwrap();
             for packet in packets.iter() {
+                let (arrived, at) = now_and_time_of(packet.timestamp());
                 let mut data = packet.data();
                 while let Some(status) = data.first() {
                     let length = if *status >= 0xf8 { 1 } else { 3 };
                     let (message, rest) = data.split_at(length);
-                    log.push((at, message.to_vec()));
+                    log.push(((at, message.to_vec()), arrived));
                     data = rest;
                 }
             }
@@ -66,8 +120,23 @@ impl Port {
         }
     }
 
+    /// What has arrived. None of it may have come much after its time.
+    #[track_caller]
     fn all(&self) -> Vec<Received> {
-        self.log.lock().unwrap().clone()
+        let log = self.log.lock().unwrap().clone();
+        for ((at, message), arrived) in &log {
+            let late = apart(*at, *arrived);
+            assert!(
+                late < LATE,
+                "{message:x?} arrived {:.3} ms after its time",
+                late * 1000.0
+            );
+        }
+        log.into_iter().map(|(received, _)| received).collect()
+    }
+
+    fn last_arrival(&self) -> u64 {
+        self.log.lock().unwrap().last().unwrap().1
     }
 }
 
@@ -161,10 +230,14 @@ fn check_pattern(offset_ms: f64) {
     let received = port.all();
     assert_nothing_hangs(&received);
     assert_eq!(times(&received, STOP).len(), 1);
-    // It stops with the audio, but cannot stop before it was asked to.
-    let stop = apart(stopped, received.last().unwrap().0);
+    // It stops with the audio, but cannot stop before it was asked to. With a
+    // negative offset the time of the stop can be that of the message before it,
+    // which may be earlier, so the arrival tells that.
     let expected = offset.max(0.0);
-    assert!((expected..expected + 0.06).contains(&stop), "{stop}");
+    let arrived = apart(stopped, port.last_arrival());
+    assert!(arrived >= expected, "{arrived}");
+    let stop = apart(stopped, received.last().unwrap().0);
+    assert!(stop < expected + 0.06, "{stop}");
 
     // It starts once, just before the first pulse.
     assert_eq!(received[0].1, START);
