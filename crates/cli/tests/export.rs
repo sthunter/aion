@@ -109,3 +109,53 @@ fn an_unknown_profile_is_refused() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(json_of(&output)["error"]["code"], "usage");
 }
+
+#[test]
+fn a_pattern_is_exported_and_its_options_need_it() {
+    let dir = library(r#"export default pattern({ bpm: 480 }, [sound("tone").play("x...")])"#);
+    let args = ["export", "main.js", "--pattern", "--cycles", "2", "--json"];
+    let output = aion(dir.path(), &args);
+    let value = json_of(&output);
+    assert_eq!(output.status.code(), Some(0), "{value}");
+    assert_eq!(value["result"]["path"], "exports/main-pattern.wav");
+    assert_eq!(value["result"]["cycles"], 2);
+    assert_eq!(value["result"]["frames"], 48000);
+    let output = aion(
+        dir.path(),
+        &["export", "main.js", "--pattern", "--tail-wrap"],
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.starts_with("exports/main-pattern.wav: cycles 1, tail wrapped, 0.500 s"),
+        "{text}"
+    );
+
+    for args in [
+        &["--cycles", "2"][..],
+        &["--tail-wrap"],
+        &["--pattern", "--sound", "a"],
+        &["--pattern", "--cycles", "0"],
+    ] {
+        let output = aion(
+            dir.path(),
+            &[&["export", "main.js", "--json"], args].concat(),
+        );
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let value = json_of(&output);
+        assert_eq!(value["error"]["code"], "usage");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("--pattern") || message.contains("--cycles"),
+            "{message}"
+        );
+    }
+
+    let dir = library(r#"export const a = sound("tone")"#);
+    let output = aion(dir.path(), &["export", "main.js", "--pattern"]);
+    assert_eq!(output.status.code(), Some(1));
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        errors.contains("main.js has no pattern to export"),
+        "{errors}"
+    );
+}

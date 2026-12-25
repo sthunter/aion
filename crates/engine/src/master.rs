@@ -83,6 +83,75 @@ pub struct Mastered {
     pub cut: bool,
 }
 
+/// How the start and end of a mix are treated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edges {
+    /// A loop as long as the channels: nothing is trimmed or faded.
+    Loop,
+    /// A pattern that starts on its first frame, which therefore gets no
+    /// lead-in, and that is at least `frames` long, plus its tail.
+    Pattern { frames: usize },
+}
+
+/// Like [`master`] for the mix of a pattern, whose timing must stay as it is.
+pub fn master_pattern(
+    mut channels: Channels,
+    edges: Edges,
+    target: f64,
+    depth: Depth,
+    seed: u64,
+) -> Mastered {
+    let rendered = channels.first().map_or(0, Vec::len);
+    let length = match edges {
+        Edges::Loop => rendered,
+        Edges::Pattern { frames } => frames.min(rendered),
+    };
+    let peak = peak(&channels);
+    if peak < SILENCE_LEVEL {
+        return Mastered {
+            samples: vec![0; length * channels.len()],
+            frames: length,
+            silent: true,
+            cut: false,
+        };
+    }
+    let gain = target / peak;
+    let mut cut = false;
+    if let Edges::Pattern { .. } = edges {
+        let audible = audible_frames(&channels, gain);
+        let end = (audible + FADE_OUT_FRAMES).max(length).min(rendered);
+        cut = end < audible + FADE_OUT_FRAMES;
+        for channel in &mut channels {
+            channel.truncate(end);
+            fade_out(channel);
+            // In place, as anything in front would move the beat.
+            if channel.first().is_some_and(|first| *first != 0.0) {
+                for (index, sample) in channel.iter_mut().take(LEAD_IN_FRAMES).enumerate() {
+                    *sample *= index as f64 / LEAD_IN_FRAMES as f64;
+                }
+            }
+        }
+    }
+    quantize(&channels, gain, depth, seed, cut)
+}
+
+/// The frames up to the last one that is above the tail level.
+fn audible_frames(channels: &Channels, gain: f64) -> usize {
+    channels
+        .iter()
+        .filter_map(|channel| channel.iter().rposition(|x| x.abs() * gain >= TAIL_LEVEL))
+        .max()
+        .map_or(0, |last| last + 1)
+}
+
+fn fade_out(channel: &mut [f64]) {
+    let end = channel.len();
+    let fade = FADE_OUT_FRAMES.min(end);
+    for (index, sample) in channel[end - fade..].iter_mut().enumerate() {
+        *sample *= (fade - 1 - index) as f64 / fade as f64;
+    }
+}
+
 /// Trims the tail, smooths the edges, brings the peak to `target` (1.0 is full
 /// scale) and rounds with dither. The same input gives the same output.
 pub fn master(mut channels: Channels, target: f64, depth: Depth, seed: u64) -> Mastered {
@@ -98,19 +167,12 @@ pub fn master(mut channels: Channels, target: f64, depth: Depth, seed: u64) -> M
     let gain = target / peak;
 
     let rendered = channels[0].len();
-    let audible = channels
-        .iter()
-        .filter_map(|channel| channel.iter().rposition(|x| x.abs() * gain >= TAIL_LEVEL))
-        .max()
-        .map_or(0, |last| last + 1);
+    let audible = audible_frames(&channels, gain);
     let end = (audible + FADE_OUT_FRAMES).min(rendered);
     let lead_in = channels.iter().any(|channel| channel[0] != 0.0);
     for channel in &mut channels {
         channel.truncate(end);
-        let fade = FADE_OUT_FRAMES.min(end);
-        for (index, sample) in channel[end - fade..].iter_mut().enumerate() {
-            *sample *= (fade - 1 - index) as f64 / fade as f64;
-        }
+        fade_out(channel);
         if lead_in {
             let first = channel[0];
             let step = first / LEAD_IN_FRAMES as f64;
@@ -118,12 +180,22 @@ pub fn master(mut channels: Channels, target: f64, depth: Depth, seed: u64) -> M
         }
     }
 
+    quantize(
+        &channels,
+        gain,
+        depth,
+        seed,
+        end < audible + FADE_OUT_FRAMES,
+    )
+}
+
+fn quantize(channels: &Channels, gain: f64, depth: Depth, seed: u64, cut: bool) -> Mastered {
     let full_scale = f64::from(depth.full_scale());
     let mut dither = Dither::new(seed);
-    let frames = channels[0].len();
+    let frames = channels.first().map_or(0, Vec::len);
     let mut samples = Vec::with_capacity(frames * channels.len());
     for frame in 0..frames {
-        for channel in &channels {
+        for channel in channels {
             let exact = channel[frame] * gain * full_scale;
             let rounded = (exact + dither.next()).round();
             samples.push(rounded.clamp(-full_scale, full_scale - 1.0) as i32);
@@ -133,7 +205,7 @@ pub fn master(mut channels: Channels, target: f64, depth: Depth, seed: u64) -> M
         samples,
         frames,
         silent: false,
-        cut: end < audible + FADE_OUT_FRAMES,
+        cut,
     }
 }
 

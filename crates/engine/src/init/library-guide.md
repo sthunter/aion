@@ -58,6 +58,22 @@ aion export patterns/first.js --sound kick
 aion export patterns/first.js --sound kick --profile stereo
 ```
 
+`--pattern` exports the file's pattern as one WAV, `exports/<file>-pattern.wav`,
+as `exports/first-pattern.wav` here:
+
+```sh
+aion export patterns/first.js --pattern
+aion export patterns/first.js --pattern --cycles 2
+aion export patterns/first.js --pattern --tail-wrap
+```
+
+It holds one cycle, or as many as `--cycles` says from cycle 1 on, and then
+what still rings, at most 10 seconds of it. With `--tail-wrap` it is exactly as
+long as the cycles and what rings on is added to its start, so it loops. A
+sound with `vary` differs between the cycles as it does when played. With
+`digitakt-1`, a hit cuts off the last one on its track, as in the default
+preview; with `stereo`, hits ring over each other as in `--preview stereo`.
+
 Exports are normalized to `headroom_dbfs` in `aion.json`, -0.5 unless set, so
 `amp` does not change how loud a WAV is. The end is cut where the sound stays
 below -60 dBFS, at the latest 10 seconds after its release, or after its start

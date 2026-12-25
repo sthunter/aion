@@ -6,7 +6,7 @@ use std::time::Duration;
 use super::Preview;
 use crate::osc::{Arg, Message, NOW, Value, after, bundle, message};
 use crate::pattern::Params;
-use crate::render::start_voice;
+use crate::render::{ignore_errors, voice_in_own_group};
 
 /// The peak level that live audio is held to: -1 dBFS.
 pub const CEILING: f32 = 0.891_250_9;
@@ -81,29 +81,15 @@ fn group_of(id: i32) -> i32 {
     id + 1
 }
 
-/// Turns off error messages for the rest of a bundle.
-fn ignore_errors() -> Vec<u8> {
-    message("/error", &[Arg::Int(-1)])
-}
-
 /// Whether a node with this ID is a voice.
 fn is_voice(id: i32) -> bool {
     id >= FIRST_VOICE && (id - FIRST_VOICE) % 2 == 0
 }
 
-/// The packet that starts a voice at an OSC time, in a group of its own. An engine can free or
-/// pause the nodes around it when it ends, or free its whole group, and this
-/// way that never reaches another voice or [`VOICE_GROUP`].
+/// The packet that starts a voice at an OSC time, in a group of its own, so
+/// that no engine can reach [`VOICE_GROUP`] or another voice.
 pub(super) fn voice(time: u64, engine: &str, id: i32, seed: u32, params: &Params) -> Vec<u8> {
-    let group = group_of(id);
-    let messages = [
-        start_voice(engine, id, VOICE_GROUP, VOICE_BUS, seed, params),
-        // The group comes second, so that a voice that did not start leaves no
-        // group behind. Only the failure of the voice is worth reporting.
-        ignore_errors(),
-        message("/g_new", &[Arg::Int(group), Arg::Int(AFTER), Arg::Int(id)]),
-        message("/g_head", &[Arg::Int(group), Arg::Int(id)]),
-    ];
+    let messages = voice_in_own_group(engine, id, VOICE_GROUP, VOICE_BUS, seed, params);
     bundle(time, &messages)
 }
 
