@@ -20,6 +20,8 @@ fn optional_fields_have_defaults() {
             sc_version: "3.14.1".to_owned(),
             headroom_dbfs: -0.5,
             audio_device: None,
+            midi_device: None,
+            midi_offset_ms: 0.0,
             sc_path: None,
         }
     );
@@ -61,5 +63,34 @@ fn invalid_file_reports_file_and_line() {
         let diagnostic = &error.diagnostics[0];
         assert_eq!(diagnostic.line, Some(2), "{diagnostic}");
         assert_eq!(diagnostic.file.as_deref(), Some("aion.json"));
+    }
+}
+
+#[test]
+fn midi_settings_are_read_and_the_offset_has_limits() {
+    let with = |offset: &str| {
+        library(&format!(
+            "{{\"sc_version\": \"3.14.1\", \"midi_device\": \"Digitakt\",\n  \"midi_offset_ms\": {offset}}}"
+        ))
+    };
+    for (text, value) in [("-200", -200.0), ("200", 200.0), ("-12.5", -12.5)] {
+        let config = Config::load(with(text).path()).unwrap();
+        assert_eq!(config.midi_offset_ms, value);
+        assert_eq!(config.midi_device.as_deref(), Some("Digitakt"));
+    }
+    for text in ["-200.1", "201", "1e300"] {
+        let error = Config::load(with(text).path()).unwrap_err();
+        assert_eq!(error.code, "config_invalid");
+        assert!(
+            error
+                .message
+                .contains("midi_offset_ms must be a number from -200 to 200"),
+            "{error}"
+        );
+        assert_eq!(error.diagnostics[0].line, Some(2));
+    }
+    for text in ["null", "\"20\""] {
+        let error = Config::load(with(text).path()).unwrap_err();
+        assert_eq!(error.code, "config_invalid");
     }
 }

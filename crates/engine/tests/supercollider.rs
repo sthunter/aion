@@ -49,6 +49,8 @@ fn config(sc_version: &str, sc_path: Option<PathBuf>) -> Config {
         sc_version: sc_version.to_owned(),
         headroom_dbfs: -0.5,
         audio_device: None,
+        midi_device: None,
+        midi_offset_ms: 0.0,
         sc_path,
     }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc};
 
 use aion_engine::analyze::{self, Analysis};
 use aion_engine::check::{
-    self, Checked, Inspected, InspectedPattern, InspectedSound, SoundSettings,
+    self, Checked, Inspected, InspectedInstrument, InspectedPattern, InspectedSound, SoundSettings,
 };
 use aion_engine::diagnostic::Diagnostic;
 use aion_engine::engines::{ParamSpec, Status, Warp};
@@ -80,6 +80,9 @@ enum Command {
         /// The audio output to use instead of audio_device in aion.json.
         #[arg(long)]
         device: Option<String>,
+        /// The port for MIDI tracks to use instead of midi_device in aion.json.
+        #[arg(long, value_name = "NAME")]
+        midi: Option<String>,
     },
     /// Measure a WAV file: levels, loudness, brightness, onsets and more.
     Analyze {
@@ -190,6 +193,7 @@ fn main() -> ExitCode {
                 once,
                 preview,
                 device,
+                midi,
             }) => run_playback(
                 cli.json,
                 &Request {
@@ -198,6 +202,7 @@ fn main() -> ExitCode {
                     once,
                     preview: preview.into(),
                     device: device.as_deref(),
+                    midi: midi.as_deref(),
                 },
             ),
         },
@@ -396,6 +401,9 @@ fn show_start(start: &Start) -> String {
     if start.silent {
         text.push_str(", muted by AION_SILENT");
     }
+    if let Some(midi) = &start.midi {
+        let _ = write!(text, "\n  MIDI to {midi}");
+    }
     text.push('\n');
     if let Some(pattern) = &start.pattern {
         text.push_str(&show_pattern(pattern));
@@ -483,7 +491,12 @@ fn show_pattern(pattern: &InspectedPattern) -> String {
             .iter()
             .map(|step| if step.is_some() { 'x' } else { '.' })
             .collect();
-        let settings = show_settings(&track.sound);
+        let settings = match &track.instrument {
+            InspectedInstrument::Sound(sound) => show_settings(sound),
+            InspectedInstrument::Midi { midi } => {
+                format!("MIDI channel {}, note {}", midi.channel, midi.note)
+            }
+        };
         let _ = writeln!(text, "    track {}: {steps}  {settings}", index + 1);
         for (step, params) in track.steps.iter().enumerate() {
             if let Some(params) = params.as_ref().filter(|params| !params.is_empty()) {

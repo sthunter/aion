@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 
 use crate::diagnostic::Diagnostic;
 use crate::report::Error;
@@ -10,6 +11,9 @@ use crate::report::Error;
 pub const FILE_NAME: &str = "aion.json";
 
 pub const DEFAULT_HEADROOM_DBFS: f64 = -0.5;
+
+/// How far `midi_offset_ms` can go in either direction.
+pub const MAX_MIDI_OFFSET_MS: f64 = 200.0;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +25,13 @@ pub struct Config {
     pub headroom_dbfs: f64,
     #[serde(default)]
     pub audio_device: Option<String>,
+    /// The name of the MIDI port that MIDI tracks are sent to.
+    #[serde(default)]
+    pub midi_device: Option<String>,
+    /// How much later than the audio everything is sent over MIDI. Earlier if
+    /// it is negative.
+    #[serde(default, deserialize_with = "midi_offset")]
+    pub midi_offset_ms: f64,
     /// A `SuperCollider.app` bundle, or a directory holding `sclang` and
     /// `scsynth`. [`Config::load`] makes a relative path relative to the
     /// library root.
@@ -30,6 +41,17 @@ pub struct Config {
 
 fn default_headroom_dbfs() -> f64 {
     DEFAULT_HEADROOM_DBFS
+}
+
+fn midi_offset<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    let offset = f64::deserialize(deserializer)?;
+    if offset.abs() > MAX_MIDI_OFFSET_MS {
+        return Err(D::Error::custom(format!(
+            "midi_offset_ms must be a number from -{MAX_MIDI_OFFSET_MS} to {MAX_MIDI_OFFSET_MS}, \
+             got {offset}"
+        )));
+    }
+    Ok(offset)
 }
 
 impl Config {

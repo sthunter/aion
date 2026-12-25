@@ -11,7 +11,7 @@ use rquickjs::{Array, Error, FromJs, Object, Result};
 
 use super::locate::{self, Sources};
 use super::{Batch, Evaluation, NamedSound, Timer};
-use crate::pattern::{Origin, Params, Pattern, Sound, Structure, Track};
+use crate::pattern::{Instrument, Midi, Origin, Params, Pattern, Sound, Structure, Track};
 
 /// Roughly what an item takes besides its text.
 const ITEM_BYTES: usize = 100;
@@ -107,6 +107,18 @@ impl<'a> Reader<'a> {
         Ok(read)
     }
 
+    fn instrument(&self, track: &Object) -> Result<Instrument> {
+        let Some(midi) = track.get::<_, Option<Object>>("midi")? else {
+            return Ok(Instrument::Sound(self.sound(&track.get("sound")?)?));
+        };
+        // `api.js` checks that these are whole numbers in the range of MIDI.
+        let number = |name: &str| Ok::<_, Error>(midi.get::<_, f64>(name)? as u8);
+        Ok(Instrument::Midi(Midi {
+            channel: number("channel")?,
+            note: number("note")?,
+        }))
+    }
+
     fn pattern(&self, pattern: &Object) -> Result<Pattern> {
         Ok(Pattern::new(Structure {
             bpm: pattern.get("bpm")?,
@@ -116,7 +128,7 @@ impl<'a> Reader<'a> {
             seed: seed(pattern)?,
             tracks: self.list(pattern.get("tracks")?, |track: Object| {
                 Ok(Track {
-                    sound: self.sound(&track.get("sound")?)?,
+                    instrument: self.instrument(&track)?,
                     steps: self.list(track.get("steps")?, |step: Option<Array>| {
                         step.map(|params| self.params(params).map(Arc::new))
                             .transpose()

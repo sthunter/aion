@@ -547,3 +547,26 @@ fn a_voice_that_reaches_the_cap_does_not_click_in_a_loop() {
         "{warning}"
     );
 }
+
+#[test]
+fn midi_tracks_are_left_out_with_a_warning() {
+    let text = |midi: &str| {
+        format!(
+            "export default pattern({{ bpm: 240 }}, [
+                sound('noise').play('x...'), {midi} sound('beep').play('..x.'),
+            ])"
+        )
+    };
+    // A sound's seed depends on where its track is.
+    let silent = "sound('beep').play([null]),";
+    let without = pattern_library(&text(silent));
+    let with = pattern_library(&text("midi(3).play('x'),"));
+    let (alone, expected) = bounce(without.path(), ONCE);
+    let (bounced, samples) = bounce(with.path(), ONCE);
+    assert!(samples == expected, "the sounds differ");
+    assert_eq!(alone.warnings, Vec::<String>::new());
+    assert_eq!(
+        bounced.warnings,
+        ["track 2 is a MIDI track (channel 3), so it is not in the export"]
+    );
+}

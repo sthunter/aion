@@ -12,6 +12,9 @@ pub const STEPS_PER_BAR: u32 = 16;
 /// The swing setting that leaves the steps evenly spaced.
 pub const STRAIGHT_SWING: f64 = 50.0;
 
+/// The velocity of the MIDI steps that do not set one.
+pub const DEFAULT_VELOCITY: u8 = 100;
+
 /// Synth seeds are whole numbers below this. SuperCollider controls are 32-bit
 /// floats, which hold every whole number up to 2^24 exactly.
 pub const SYNTH_SEED_LIMIT: u32 = 1 << 24;
@@ -40,11 +43,28 @@ pub struct Sound {
     pub origin: Option<Origin>,
 }
 
+/// What a track sends over MIDI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Midi {
+    /// From 1 to 16.
+    pub channel: u8,
+    /// The note of the steps that do not set another one.
+    pub note: u8,
+}
+
+/// What a track plays.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Instrument {
+    Sound(Sound),
+    Midi(Midi),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
-    pub sound: Sound,
+    pub instrument: Instrument,
     /// The steps as written, before repeating to fill the cycle: `None` is a
-    /// rest, and a hit holds its parameter overrides.
+    /// rest, and a hit holds its overrides: parameters of the sound, or `note`
+    /// and `velocity` as whole numbers in the range of MIDI.
     pub steps: Vec<Option<Arc<Params>>>,
     /// The call of `play`.
     pub origin: Option<Origin>,
@@ -66,10 +86,38 @@ pub struct Structure {
 /// What it takes to get from one sound or pattern to another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Difference {
-    /// Only parameters of sounds differ, not those of single steps.
+    /// Only parameters of sounds or the notes of MIDI voices differ, not those
+    /// of single steps.
     Params,
     /// Anything else, with or without parameters.
     Structure,
+}
+
+impl Track {
+    /// `None` for a MIDI track.
+    pub fn sound(&self) -> Option<&Sound> {
+        match &self.instrument {
+            Instrument::Sound(sound) => Some(sound),
+            Instrument::Midi(_) => None,
+        }
+    }
+}
+
+impl Instrument {
+    /// How `new` differs. `None` if they are alike.
+    fn difference(&self, new: &Instrument) -> Option<Difference> {
+        match (self, new) {
+            (Instrument::Sound(old), Instrument::Sound(new)) => old.difference(new),
+            (Instrument::Midi(old), Instrument::Midi(new)) => {
+                let Midi { channel, note } = old;
+                if *channel != new.channel {
+                    return Some(Difference::Structure);
+                }
+                (*note != new.note).then_some(Difference::Params)
+            }
+            _ => Some(Difference::Structure),
+        }
+    }
 }
 
 impl Sound {
@@ -102,11 +150,29 @@ impl Sound {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pattern {
     pub structure: Structure,
-    /// The hits of one cycle, sorted by time and then by track.
+    /// The hits of the sounds in one cycle, sorted by time and then by track.
     pub events: Vec<Event>,
+    /// The hits of the MIDI tracks, in the same order.
+    pub notes: Vec<Note>,
 }
 
-/// One hit.
+/// One hit of a MIDI track.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    /// Seconds from the start of the cycle.
+    pub time: f64,
+    /// Index into the pattern's tracks.
+    pub track: usize,
+    /// 0-based step in the cycle.
+    pub step: u32,
+    /// From 1 to 16.
+    pub channel: u8,
+    pub note: u8,
+    /// From 1 to 127.
+    pub velocity: u8,
+}
+
+/// One hit of a sound.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
     /// Seconds from the start of the cycle.
@@ -128,8 +194,12 @@ pub struct Event {
 
 impl Pattern {
     pub fn new(structure: Structure) -> Self {
-        let events = structure.events();
-        Self { structure, events }
+        let (events, notes) = structure.events();
+        Self {
+            structure,
+            events,
+            notes,
+        }
     }
 }
 
@@ -151,14 +221,14 @@ impl Structure {
         let mut result = None;
         for (old, new) in tracks.iter().zip(&new.tracks) {
             let Track {
-                sound,
+                instrument,
                 steps,
                 origin: _,
             } = old;
             if *steps != new.steps {
                 return Some(Difference::Structure);
             }
-            match sound.difference(&new.sound) {
+            match instrument.difference(&new.instrument) {
                 None => {}
                 Some(Difference::Params) => result = Some(Difference::Params),
                 Some(Difference::Structure) => return Some(Difference::Structure),
@@ -177,6 +247,16 @@ impl Structure {
         self.seconds(f64::from(self.steps()))
     }
 
+    /// Length of a 16th note in seconds, without swing.
+    pub fn step_seconds(&self) -> f64 {
+        self.seconds(1.0)
+    }
+
+    /// Whether any track goes out over MIDI.
+    pub fn has_midi(&self) -> bool {
+        self.tracks.iter().any(|track| track.sound().is_none())
+    }
+
     fn seconds(&self, steps: f64) -> f64 {
         steps * 15.0 / self.bpm
     }
@@ -190,8 +270,9 @@ impl Structure {
         self.seconds(f64::from(step) + delay)
     }
 
-    fn events(&self) -> Vec<Event> {
+    fn events(&self) -> (Vec<Event>, Vec<Note>) {
         let mut events = Vec::new();
+        let mut notes = Vec::new();
         // Swing is under 100%, so a step never starts after the next one.
         for step in 0..self.steps() {
             for (index, track) in self.tracks.iter().enumerate() {
@@ -199,7 +280,21 @@ impl Structure {
                 let Some(Some(overrides)) = written else {
                     continue;
                 };
-                let sound = &track.sound;
+                let sound = match &track.instrument {
+                    Instrument::Sound(sound) => sound,
+                    Instrument::Midi(midi) => {
+                        let set = |name| overrides.get(name).map(|value| *value as u8);
+                        notes.push(Note {
+                            time: self.step_time(step),
+                            track: index,
+                            step,
+                            channel: midi.channel,
+                            note: set("note").unwrap_or(midi.note),
+                            velocity: set("velocity").unwrap_or(DEFAULT_VELOCITY),
+                        });
+                        continue;
+                    }
+                };
                 events.push(Event {
                     time: self.step_time(step),
                     track: index,
@@ -213,7 +308,14 @@ impl Structure {
                 });
             }
         }
-        events
+        (events, notes)
+    }
+}
+
+impl Note {
+    /// The bar of the cycle that this hit is in, from 0.
+    pub fn bar(&self) -> u32 {
+        self.step / STEPS_PER_BAR
     }
 }
 

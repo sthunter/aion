@@ -6,7 +6,7 @@ the coding agent. The user is also learning synthesis from the engines you
 write.
 
 ```
-aion.json          the pinned SuperCollider version
+aion.json          the pinned SuperCollider version, and settings
 engines/*.scd      one engine per file: kick, snare, hat, bass
 patterns/*.js      sounds, batches of sounds, and patterns
 .cache/            compiled engines (ignored by Git, safe to delete)
@@ -125,6 +125,16 @@ With `--sound`, each save plays the sound or batch from its start, and `--once`
 ends it after the first time. A new `audio_device` in `aion.json` needs a restart.
 You can check and export while it plays.
 
+Tracks made with `midi` go to a MIDI port, such as a Digitakt on USB, together
+with a clock at the pattern's tempo, start and stop. The name of the port is
+`midi_device` in `aion.json`, or the option `--midi <name>` of the play command.
+If it is missing or wrong, the error lists the ports that there are.
+
+If MIDI and audio are not heard together, set `midi_offset_ms` in `aion.json`,
+from -200 to 200: a positive number sends all MIDI later, a negative one earlier.
+A change of the port or the offset needs a restart. With a negative offset, a save
+has to come that much earlier to make the next bar.
+
 The default preview, `digitakt`, is what the hardware does: mono, and a new hit
 on a track cuts off the last one there. `stereo` lets hits ring over each other,
 each for at most 10 seconds after its release, or after its start if it has no
@@ -241,7 +251,7 @@ SynthDef(\tom, { |out = 0, amp = 0.7, seed = 0, gate = 1,
 
 ## JavaScript API
 
-`sound`, `pattern` and `rng` are globals.
+`sound`, `midi`, `pattern` and `rng` are globals.
 
 - `sound(engine, params = {}, options = {})` makes a sound. `params` are numbers
   inside the engine's ranges. `options`:
@@ -253,6 +263,12 @@ SynthDef(\tom, { |out = 0, amp = 0.7, seed = 0, gate = 1,
   string of `x` (hit) and `.` (rest), where spaces are ignored, or an array
   holding `null` for a rest and an object of params for a hit. A track shorter
   than the pattern repeats.
+- `midi(channel, { note = 60 })` makes a MIDI voice, used like a sound:
+  `midi(1).play("x...")`. Channels are 1 to 16. In an array, a hit can set `note`
+  (0 to 127) and `velocity` (1 to 127, 100 if not set), as in
+  `[{ velocity: 60 }, null]`. Each note lasts for a 16th. Exports leave MIDI
+  tracks out and say so. A MIDI voice is not a sound, so it cannot be exported or
+  be part of a batch.
 - `pattern(options, tracks)` makes a pattern. `options`: `bpm` (1 to 1000,
   required), `bars` (1 to 256, default 1), `swing` (50 to 80, default 50 which
   is straight) and `seed` (default 0).
