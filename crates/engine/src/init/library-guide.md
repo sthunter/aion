@@ -1,0 +1,215 @@
+# Aion library
+
+This is an Aion library: sounds and patterns are JavaScript files, and the
+synths that make them ("engines") are SuperCollider files in `engines/`. You are
+the coding agent. The user is also learning synthesis from the engines you
+write.
+
+```
+aion.json          the pinned SuperCollider version
+engines/*.scd      one engine per file: kick, snare, hat, bass
+patterns/*.js      sounds, batches of sounds, and patterns
+.cache/            compiled engines (ignored by Git, safe to delete)
+exports/           ignored by Git
+```
+
+## The loop
+
+Run these from the folder that holds `aion.json`.
+
+1. Edit an engine or a `.js` file.
+2. Check it. This compiles the engines that changed and compares every sound
+   and pattern with their parameters:
+
+   ```sh
+   aion check
+   ```
+
+3. Fix what it reports, as `file:line: message`, and check again until it is ok.
+4. List the engines with their parameter ranges, and every sound, batch and
+   pattern with the values it ended up with:
+
+   ```sh
+   aion inspect
+   ```
+
+Add `--json` to read the result as a program. It prints one line:
+
+```sh
+aion check --json
+aion inspect --json
+```
+
+Success is `{"ok": true, "result": ..., "diagnostics": [...]}`. Failure has a
+non-zero exit code and is
+`{"ok": false, "error": {"code": ..., "message": ...}, "diagnostics": [...]}`.
+Each diagnostic has `file`, `line`, `message` and `severity`.
+
+A passing check means the library is well formed. It does not tell you what
+anything sounds like, and Aion cannot play or render sounds yet, so do not claim
+to know how one sounds.
+
+## Engine contract
+
+An engine is `engines/<name>.scd`. `aion check` enforces these rules:
+
+- The file's last expression is a `SynthDef` called `<name>`.
+- It has the controls `out`, `amp`, `seed` and `gate`. Aion sets `out`, `seed`
+  and `gate`; sounds set `amp` and the other parameters.
+- It seeds its randomness with `RandSeed.ir(1, seed)`, even if it has no noise.
+- It writes stereo audio with `Out.ar(out, ...)`.
+- Each other control has a single number as its default and a spec in
+  `metadata: (specs: (...))`, written `[min, max, warp, step, default, units]`.
+  A spec for `amp` is optional.
+- Both ends of a spec are finite, and the default lies between them. The warp is
+  `\lin`, `\exp`, `\amp`, `\db`, `\sin`, `\cos` or a curve number.
+
+Keep these too, though `aion check` cannot test them:
+
+- When `gate` goes to 0, fade out in 5 ms and free the voice:
+  `EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2)`.
+- End without the gate as well: some envelope has `doneAction: 2`, and it is the
+  longest one. A sound with no `duration` rings until the engine ends it.
+- With `\exp`, keep both ends of the range above 0.
+
+### How to write an engine
+
+The user learns synthesis by reading engines, so write every new one like the
+starter engines:
+
+- Keep it short.
+- Put the stages in signal-flow order: sources, then what shapes them, then the
+  gate and the output.
+- Comment **every stage of the signal path** in plain language: what it does to
+  the sound, and what to try changing. Explain a term such as "resonance" the
+  first time you use it.
+- Keep the comments true when you change the code.
+
+A complete example, to be saved as `engines/tom.scd`:
+
+```supercollider
+// Tom: a tone that bends down a little, with some noise for the skin.
+(
+SynthDef(\tom, { |out = 0, amp = 0.7, seed = 0, gate = 1,
+	freq = 110, bend = 0.5, decay = 0.35, skin = 0.15|
+	var pitch, tone, hiss, sig;
+
+	// Makes the noise below the same every time for the same seed.
+	RandSeed.ir(1, seed);
+
+	// 1. Pitch envelope: starts a bit above freq and settles, like a struck skin.
+	//    Try: bend 0 for a steady note, 2 for a laser-like "pew".
+	pitch = freq * (1 + (bend * EnvGen.ar(Env.perc(0, 0.08))));
+
+	// 2. Tone: a triangle wave, a sine with a few soft overtones.
+	//    Try: SinOsc.ar(pitch) for a rounder tom.
+	tone = LFTri.ar(pitch);
+
+	// 3. Skin: low-pass filtered noise, which removes the harsh highs.
+	//    Try: a higher filter frequency for a brighter slap.
+	hiss = LPF.ar(WhiteNoise.ar, 3000) * skin;
+
+	// 4. Amplitude envelope: how long the drum rings. The voice ends with it.
+	//    Try: decay 0.1 for a dry tom, 1 for a floor tom that booms.
+	sig = (tone + hiss) * EnvGen.ar(Env.perc(0.001, decay), doneAction: 2);
+
+	// 5. Gate: fades out in 5 ms and ends the voice when gate goes to 0.
+	sig = sig * EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2);
+
+	// 6. Output: the level, copied to left and right.
+	Out.ar(out, (sig * amp) ! 2);
+}, metadata: (specs: (
+	freq: [50, 400, \exp, 0, 110, "Hz"],
+	bend: [0, 2, \lin, 0, 0.5, "x"],
+	decay: [0.05, 2, \exp, 0, 0.35, "s"],
+	skin: [0, 1, \lin, 0, 0.15]
+)))
+)
+```
+
+## JavaScript API
+
+`sound`, `pattern` and `rng` are globals.
+
+- `sound(engine, params = {}, options = {})` makes a sound. `params` are numbers
+  inside the engine's ranges. `options`:
+  - `duration`: seconds until the gate goes to 0. Without it the sound rings
+    until the engine ends it.
+  - `seed`: a whole number, default 0. Another seed gives other noise.
+  - `vary`: `true` changes the noise on each pattern cycle. Default `false`.
+- `sound(...).play(steps)` makes a track. Steps are 16th notes. `steps` is a
+  string of `x` (hit) and `.` (rest), where spaces are ignored, or an array
+  holding `null` for a rest and an object of params for a hit. A track shorter
+  than the pattern repeats.
+- `pattern(options, tracks)` makes a pattern. `options`: `bpm` (1 to 1000,
+  required), `bars` (1 to 256, default 1), `swing` (50 to 80, default 50 which
+  is straight) and `seed` (default 0).
+- `rng(seed)` returns a function that gives numbers from 0 up to 1, the same
+  series for the same seed.
+
+What a file exports:
+
+- a named sound is a sound, called by the export's name;
+- a named array of sounds is a batch, its sounds called `name-1`, `name-2`, ...;
+- the default export is the file's pattern.
+
+Files can import other `.js` files of the library by relative path. They have no
+network, clock or other file access, and must finish within 2 seconds and 64 MB.
+
+```js
+import { kick } from "./first.js"
+
+export const openHat = sound("hat", { decay: 0.5 }, { seed: 3, vary: true })
+
+export default pattern({ bpm: 128, bars: 2, swing: 56, seed: 1 }, [
+  kick.play("x... x... x... x..."),
+  openHat.play(".... ...x"),
+  sound("bass", { freq: 49 }, { duration: 0.25 }).play([
+    null, null, {}, null, null, null, { freq: 73.4, res: 0.7 }, null,
+  ]),
+])
+```
+
+## Exploring a sound
+
+Generate a batch from ranges, let the user choose, then narrow the ranges.
+
+Start wide. Pick random values with `rng`, so that the batch is the same each
+time it is read. Spread frequencies and times with `spread`, which gives low
+values as much room as high ones:
+
+```js
+const random = rng(1)
+const between = (low, high) => low + random() * (high - low)
+const spread = (low, high) => low * (high / low) ** random()
+
+export const kicks = Array.from({ length: 16 }, () =>
+  sound("kick", {
+    freq: spread(35, 90),
+    sweep: between(1, 8),
+    decay: spread(0.1, 1.2),
+    drive: spread(1, 6),
+  }),
+)
+```
+
+`aion inspect` shows the values of `kicks-1` to `kicks-16`. When the user names
+the ones they like, shrink each range around those values, keep what they agree
+on fixed, and change the seed:
+
+```js
+const random = rng(2)
+const between = (low, high) => low + random() * (high - low)
+const spread = (low, high) => low * (high / low) ** random()
+
+export const kicksNarrow = Array.from({ length: 8 }, () =>
+  sound("kick", {
+    freq: spread(45, 55),
+    sweep: between(3, 4),
+    decay: spread(0.3, 0.5),
+    drive: 2,
+  }),
+)
+```
+
+Once one is right, copy its values into a named sound.

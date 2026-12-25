@@ -150,14 +150,26 @@ fn not_found(missing: &str, sc_path: Option<&Path>, env: &SearchEnv) -> Error {
 /// Resolves the binaries for `config` and reads their versions. A version other
 /// than the pinned one is a warning, not an error.
 pub fn locate(config: &Config, env: &SearchEnv) -> Result<(Installation, Vec<Diagnostic>), Error> {
-    let binaries = resolve(config.sc_path.as_deref(), env)?;
-    let installation = Installation {
+    let installation = installed(config.sc_path.as_deref(), env)?;
+    let warnings = version_warnings(&config.sc_version, &installation);
+    Ok((installation, warnings))
+}
+
+/// Like [`locate`] for a new library, which pins the version of `sclang`. A
+/// different `scsynth` version is a warning.
+pub fn detect(env: &SearchEnv) -> Result<(Installation, Vec<Diagnostic>), Error> {
+    let installation = installed(None, env)?;
+    let warnings = version_warnings(&installation.sclang_version, &installation);
+    Ok((installation, warnings))
+}
+
+fn installed(sc_path: Option<&Path>, env: &SearchEnv) -> Result<Installation, Error> {
+    let binaries = resolve(sc_path, env)?;
+    Ok(Installation {
         sclang_version: read_version(Binary::Sclang, &binaries.sclang)?,
         scsynth_version: read_version(Binary::Scsynth, &binaries.scsynth)?,
         binaries,
-    };
-    let warnings = version_warnings(&config.sc_version, &installation);
-    Ok((installation, warnings))
+    })
 }
 
 fn version_warnings(pinned: &str, installation: &Installation) -> Vec<Diagnostic> {
