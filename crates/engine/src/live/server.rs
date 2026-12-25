@@ -15,7 +15,7 @@ use super::{Preview, bus};
 use crate::config;
 use crate::osc::{self, Arg, Message, message};
 use crate::process::{Guarded, Scratch};
-use crate::render::RATE;
+use crate::render::{MEMORY_KB, RATE};
 use crate::report::Error;
 
 /// How long `scsynth` may take to open the audio device. Generous because macOS
@@ -142,6 +142,7 @@ impl Server {
         command
             .args(["-u", &port.to_string(), "-B", "127.0.0.1"])
             .args(["-i", "0", "-o", "2", "-S", &RATE.to_string()])
+            .args(["-m", MEMORY_KB])
             // Clip at full scale whatever else goes wrong.
             .args(["-s", "1"])
             // Load no SynthDefs that the user keeps for other work, and do not
