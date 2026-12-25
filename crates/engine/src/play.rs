@@ -203,7 +203,7 @@ pub fn prepare(
             request.device.is_some(),
             compiler,
             build,
-            &version,
+            (evaluation, &version),
             watched.with_scripts(scripts),
         )
     });

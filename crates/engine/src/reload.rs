@@ -4,12 +4,15 @@
 //! Files are watched by looking at them often. That needs no other library,
 //! notices files that are replaced as well as those that are written to, and is
 //! quicker than the 200 ms in which a change should be heard.
+//!
+//! Engines take long to compile, up to 10 seconds if one hangs. That happens on
+//! a thread of its own, so that it holds up nothing else.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -216,7 +219,7 @@ impl Files {
     fn changed(&self, now: &Files) -> BTreeSet<PathBuf> {
         let paths = self.0.keys().chain(now.0.keys());
         paths
-            .filter(|path| self.stamp(path) != now.stamp(path))
+            .filter(|path| self.0.get(*path) != now.0.get(*path))
             .cloned()
             .collect()
     }
@@ -279,36 +282,16 @@ impl Watched {
     }
 }
 
-/// What has changed and is still to be dealt with.
-#[derive(Debug, Clone, Default)]
-struct Changes {
-    config: bool,
-    engines: BTreeSet<PathBuf>,
-    scripts: bool,
-    /// The engines that `scsynth` got in a new version, by name.
-    loaded: BTreeSet<String>,
-}
+/// What the file that plays says, and what was chosen from it.
+type Script = Arc<(Evaluation, Program)>;
+
+/// What a compile gives, see [`Compiler::build_file`].
+type Compiled = Result<(Option<Engine>, Vec<Diagnostic>), Error>;
 
 /// Loads a new version after each save.
 pub(crate) struct Reloader {
-    source: Source,
-    /// What plays, and whether its audio device was given on the command line.
-    config: Config,
-    device_given: bool,
     compiler: Compiler,
-    /// Each engine as it last compiled.
-    build: Build,
-    /// Whether some engines could not be looked at since they changed.
-    is_stale: bool,
-    /// The SynthDefs that `scsynth` has.
-    loaded: BTreeMap<String, Vec<u8>>,
-    /// The files as they were when they were last read.
-    seen: Watched,
-    /// What was read too early, and has to be read again even if nothing else
-    /// changes.
-    unfinished: Option<Changes>,
-    /// The files with errors that were reported and are still there.
-    failing: BTreeSet<String>,
+    watcher: Watcher,
 }
 
 /// What a [`Reloader`] needs from the player.
@@ -320,15 +303,15 @@ pub(crate) struct Player {
 }
 
 impl Reloader {
-    /// `seen` is the state of the files from just before they were read for
-    /// `version`, whose engines are already in `scsynth`, or will be.
+    /// `seen` is the state of the files from just before they were read for the
+    /// evaluation and the version made from it, whose engines are already in `scsynth`, or will be.
     pub fn new(
         source: Source,
         config: Config,
         device_given: bool,
         compiler: Compiler,
         build: Build,
-        version: &Version,
+        (evaluation, version): (Evaluation, &Version),
         seen: Watched,
     ) -> Self {
         let engines = version.engines.values();
@@ -336,144 +319,208 @@ impl Reloader {
             let synthdef = engine.synthdef.clone()?;
             Some((engine.name.clone(), synthdef))
         });
-        Self {
+        let good = Arc::new((evaluation, version.program.clone()));
+        let watcher = Watcher {
             source,
             config,
             device_given,
-            compiler,
-            build,
-            is_stale: false,
-            loaded: loaded.collect(),
+            settled: seen.scripts.clone(),
             seen,
-            unfinished: None,
+            script: Ok(good.clone()),
+            is_new: false,
+            is_unread: false,
+            told: None,
+            good,
+            build,
+            waiting: VecDeque::new(),
+            compiling: None,
+            skipped: BTreeSet::new(),
+            retry: BTreeSet::new(),
+            loaded: loaded.collect(),
+            changed: BTreeSet::new(),
             failing: BTreeSet::new(),
-        }
+            is_troubled: false,
+        };
+        Self { compiler, watcher }
     }
 
     /// Watches the files until `player.stop` is set, which also ends a compile
     /// that is running.
-    pub fn run(mut self, player: &Player) {
-        self.compiler.stop_with(player.stop.clone());
-        while let Some(now) = self.next_save(&player.stop) {
-            self.reload(now, player);
-        }
+    pub fn run(self, player: &Player) {
+        let Self {
+            mut compiler,
+            mut watcher,
+        } = self;
+        compiler.stop_with(player.stop.clone());
+        let (jobs, files) = channel::<PathBuf>();
+        let (results, compiled) = channel();
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().name("aion-compile".to_owned());
+            let spawned = thread.spawn_scoped(scope, move || {
+                for file in files {
+                    if results.send(compiler.build_file(&file)).is_err() {
+                        break;
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                let message = format!("could not start a thread, so saves are ignored: {e}");
+                let _ = player
+                    .lines
+                    .send(Line::Warning(Diagnostic::warning(message)));
+                return;
+            }
+            // Takes `jobs` along, which ends the thread.
+            watcher.run(player, jobs, &compiled);
+        });
     }
+}
 
-    /// Waits until files have changed and are settled. `None` when it is time
-    /// to stop.
-    fn next_save(&self, stop: &AtomicBool) -> Option<Watched> {
+/// What there is to tell the player.
+#[derive(Default)]
+struct News {
+    errors: Vec<Error>,
+    /// The engine file that was compiled as it is now.
+    judged: Option<PathBuf>,
+    /// What is wrong with it.
+    problems: Vec<Diagnostic>,
+}
+
+/// Knows what the files said last, and what of that plays.
+struct Watcher {
+    source: Source,
+    /// What plays, and whether its audio device was given on the command line.
+    config: Config,
+    device_given: bool,
+    /// The files as they were when they were last read.
+    seen: Watched,
+    /// The scripts as they were when they had settled, before they were read.
+    settled: Files,
+
+    /// What the scripts say.
+    script: Result<Script, Error>,
+    /// Whether the player does not have `script` yet.
+    is_new: bool,
+    /// Whether the scripts were read too early, and have to be read again even
+    /// if they do not change any more.
+    is_unread: bool,
+    /// The error in `script` that was reported.
+    told: Option<Error>,
+    /// The last script that was fine, which is what plays.
+    good: Script,
+
+    /// Each engine as it last compiled, and what is wrong with it now.
+    build: Build,
+    /// The engine files to compile, in this order.
+    waiting: VecDeque<PathBuf>,
+    /// The one that is being compiled, as it was before.
+    compiling: Option<(PathBuf, Option<Stamp>)>,
+    /// The engine files whose last result came too late, as they had changed
+    /// again.
+    skipped: BTreeSet<PathBuf>,
+    /// The engine files that could not be compiled for another reason than
+    /// what is in them. Any save is a reason to try again.
+    retry: BTreeSet<PathBuf>,
+    /// The SynthDefs that `scsynth` has.
+    loaded: BTreeMap<String, Vec<u8>>,
+    /// Those that it got in a new version, until the player knows.
+    changed: BTreeSet<String>,
+
+    /// The files with errors that were reported and are still there.
+    failing: BTreeSet<String>,
+    /// Whether there was an error since all was well.
+    is_troubled: bool,
+}
+
+impl Watcher {
+    /// Reads files that have changed once they are settled, and passes engines
+    /// on to be compiled one at a time.
+    fn run(&mut self, player: &Player, jobs: Sender<PathBuf>, compiled: &Receiver<Compiled>) {
         let mut last = self.seen.clone();
         let mut first_change = None;
         let mut last_change = Instant::now();
-        while !stop.load(Ordering::Relaxed) {
+        while !player.stop.load(Ordering::Relaxed) {
             let now = self.seen.again(&self.source.root);
-            if now == self.seen && self.unfinished.is_none() {
+            if now == self.seen && !self.is_unread {
                 first_change = None;
             } else {
-                let first_change = *first_change.get_or_insert_with(Instant::now);
+                let since = *first_change.get_or_insert_with(Instant::now);
                 if now != last {
                     last_change = Instant::now();
                 }
                 let is_settled = last_change.elapsed() >= SETTLE && !self.seen.is_halfway(&now);
-                if is_settled || first_change.elapsed() >= PATIENCE {
-                    return Some(now);
+                if is_settled || since.elapsed() >= PATIENCE {
+                    self.read(now.clone(), player);
+                    first_change = None;
                 }
             }
             last = now;
-            std::thread::sleep(POLL);
+
+            if self.compiling.is_none()
+                && let Some(file) = self.waiting.pop_front()
+            {
+                let stamp = self.seen.engines.stamp(&file);
+                self.compiling = Some((file.clone(), stamp));
+                let _ = jobs.send(file);
+            }
+            match compiled.recv_timeout(POLL) {
+                Ok(result) => self.judge(result, player),
+                Err(RecvTimeoutError::Timeout) => {}
+                // It panicked, which the end of its scope passes on.
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
-        None
     }
 
-    fn reload(&mut self, now: Watched, player: &Player) {
-        let mut changes = self.unfinished.take().unwrap_or_default();
-        changes.config |= self.seen.config != now.config;
-        changes
-            .engines
-            .extend(self.seen.engines.changed(&now.engines));
-        changes.scripts |= self.seen.scripts != now.scripts;
+    /// Deals with files that have changed. Engines only get in line.
+    fn read(&mut self, now: Watched, player: &Player) {
+        let has_config = self.seen.config != now.config;
+        let engines = self.seen.engines.changed(&now.engines);
+        let has_scripts = self.is_unread || self.seen.scripts != now.scripts;
         self.seen = now;
-        let failing_before = self.failing.clone();
-        let settled = self.seen.scripts.clone();
 
-        let mut warning = None;
-        let mut errors = Vec::new();
-        if changes.config {
+        let mut news = News::default();
+        let mut has_news = has_scripts;
+        if has_config {
+            let name = PathBuf::from(config::FILE_NAME);
             match self.read_config() {
-                Ok(found) => {
+                Ok(warning) => {
                     self.failing.remove(config::FILE_NAME);
-                    warning = found;
+                    if let Some(warning) = warning {
+                        let _ = player.lines.send(Line::Warning(warning));
+                    }
+                    has_news = true;
                 }
+                // Another save was replacing it just now, so it is read again.
+                Err(_) if Files::look(&self.source.root, [name]) != self.seen.config => {}
                 Err(error) => {
                     self.failing.insert(config::FILE_NAME.to_owned());
-                    errors.push(error);
+                    news.errors.push(error);
+                    has_news = true;
                 }
             }
         }
-        let mut engine_problems = Vec::new();
-        if self.is_stale || !changes.engines.is_empty() {
-            let result = self.compiler.build();
-            self.is_stale = result.is_err();
-            match result {
-                Ok(build) => engine_problems = self.keep(build, &changes.engines),
-                Err(error) => errors.push(error),
+        let compiling = self.compiling.as_ref().map(|(file, _)| file);
+        let retry = self.retry.iter().filter(|file| Some(*file) != compiling);
+        for file in retry.cloned().chain(engines).collect::<Vec<_>>() {
+            if !self.seen.engines.0.contains_key(&file) {
+                self.forget(&file);
+                has_news = true;
+            } else if !self.waiting.contains(&file) {
+                self.waiting.push_back(file);
             }
         }
-        let name = self.source.label();
-        let version = match self.load(player, &mut changes.loaded) {
-            Ok(version) => {
-                self.failing.remove(&name);
-                if !engine_problems.is_empty() {
-                    let count = count(engine_problems.len());
-                    let message = format!("could not compile {}/: {count}", engines::DIRECTORY);
-                    let mut error = Error::new("engine_failed", message);
-                    error.diagnostics = engine_problems;
-                    errors.push(error);
-                }
-                Some(version)
-            }
-            Err(mut error) => {
-                self.failing.insert(name);
-                for problem in engine_problems {
-                    if !error.diagnostics.contains(&problem) {
-                        error.diagnostics.push(problem);
-                    }
-                }
-                errors.push(error);
-                None
-            }
-        };
-
-        if !errors.is_empty() {
-            // A file that another save was replacing just now can look broken.
-            self.seen.scripts.go_back_to(&settled);
-            if self.seen.again(&self.source.root) != self.seen {
-                self.failing = failing_before;
-                self.unfinished = Some(changes);
-                return;
-            }
+        if has_scripts {
+            self.settled = self.seen.scripts.clone();
+            let (result, scripts) = self.source.evaluate(&player.stop);
+            self.seen.scripts = scripts;
+            self.script = result.map(Arc::new);
+            self.is_new = true;
+            self.is_unread = false;
+            self.told = None;
         }
-        if player.stop.load(Ordering::Relaxed) {
-            // Stopping makes things fail that are fine.
-            return;
-        }
-        if let Some(warning) = warning {
-            let _ = player.lines.send(Line::Warning(warning));
-        }
-        let has_news = changes.scripts || !changes.loaded.is_empty();
-        let is_only_broken = !errors.is_empty() && !has_news;
-        for mut error in errors {
-            error.message.push_str("; what played before goes on");
-            let _ = player.lines.send(error.into());
-        }
-        if let Some(version) = version
-            && !is_only_broken
-        {
-            let _ = player.updates.send(Update {
-                version,
-                changed_engines: changes.loaded.into_iter().collect(),
-                recovered: !failing_before.is_empty() && self.failing.is_empty() && !self.is_stale,
-            });
+        if has_news {
+            self.tell(news, player);
         }
     }
 
@@ -502,44 +549,206 @@ impl Reloader {
         }))
     }
 
-    /// Takes over the engines that compile, and keeps the last good version of
-    /// the others. Returns the problems in the files that changed.
-    fn keep(&mut self, mut build: Build, changed: &BTreeSet<PathBuf>) -> Vec<Diagnostic> {
-        let mut broken = BTreeSet::new();
-        for engine in &mut build.engines {
-            if engine.specs.is_some() {
-                continue;
+    /// Drops an engine whose file is gone.
+    fn forget(&mut self, file: &Path) {
+        self.waiting.retain(|waiting| waiting != file);
+        self.skipped.remove(file);
+        self.retry.remove(file);
+        self.failing.remove(&*file.to_string_lossy());
+        self.build.engines.retain(|e| engine_file(&e.name) != file);
+        self.build.diagnostics.retain(|d| !is_in(d, file));
+    }
+
+    /// Deals with the result of the compile that was running.
+    fn judge(&mut self, result: Compiled, player: &Player) {
+        let Some((file, stamp)) = self.compiling.take() else {
+            return;
+        };
+        let mut news = News::default();
+        match result {
+            // It is the same for all others.
+            Err(error) => {
+                self.retry.insert(file);
+                self.retry.extend(self.waiting.drain(..));
+                news.errors.push(error);
             }
-            broken.insert(format!("{}/{}.scd", engines::DIRECTORY, engine.name));
-            let good = |e: &&Engine| e.name == engine.name && e.specs.is_some();
-            if let Some(good) = self.build.engines.iter().find(good) {
-                *engine = good.clone();
+            Ok((engine, problems)) => {
+                let now = Stamp::of(&self.source.root.join(&file));
+                if now.is_none() || !self.seen.engines.0.contains_key(&file) {
+                    // It is gone, or will be back in a moment.
+                    return;
+                }
+                // The next compile says more about a file that has changed
+                // again. But one that never stops changing has to be judged too.
+                let is_final = now == stamp || self.skipped.contains(&file);
+                if is_final {
+                    self.skipped.remove(&file);
+                } else {
+                    self.skipped.insert(file.clone());
+                    if !problems.is_empty() {
+                        return;
+                    }
+                }
+                self.keep(&file, engine, &problems);
+                news.problems = problems;
+                news.judged = is_final.then_some(file);
             }
         }
-        // Leaves the settings and the file that plays as they are.
-        self.failing
-            .retain(|file| !file.ends_with(".scd") || broken.contains(file));
-        let mut problems = Vec::new();
-        for problem in &build.diagnostics {
-            let Some(file) = &problem.file else { continue };
-            if changed.contains(Path::new(file)) {
-                problems.push(problem.clone());
-                if broken.contains(file) {
-                    self.failing.insert(file.clone());
+        self.tell(news, player);
+    }
+
+    /// Takes over an engine that compiled. Of one that did not, keeps the last
+    /// good version and the problems.
+    fn keep(&mut self, file: &Path, engine: Option<Engine>, problems: &[Diagnostic]) {
+        self.retry.remove(file);
+        let name = file.to_string_lossy().into_owned();
+        if problems.is_empty() {
+            self.failing.remove(&name);
+        } else {
+            self.failing.insert(name);
+        }
+        let Build {
+            engines,
+            diagnostics,
+        } = &mut self.build;
+        diagnostics.retain(|d| !is_in(d, file));
+        diagnostics.extend_from_slice(problems);
+        let Some(engine) = engine else { return };
+        match engines.iter_mut().find(|old| old.name == engine.name) {
+            Some(good) if good.specs.is_some() && engine.specs.is_none() => {}
+            Some(old) => *old = engine,
+            None => {
+                engines.push(engine);
+                engines.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+        }
+    }
+
+    /// Reports errors, and passes on what can play now. If the scripts are
+    /// broken, that is what plays already, with the engines as they are now.
+    fn tell(&mut self, news: News, player: &Player) {
+        let News {
+            mut errors,
+            judged,
+            mut problems,
+        } = news;
+        let label = self.source.label();
+        let checked = self.script.clone().and_then(|script| {
+            let version = self.check(&script)?;
+            Ok((script, version))
+        });
+        let mut version = None;
+        match checked {
+            Ok((script, checked)) => match self.load(&checked, player) {
+                Ok(()) => {
+                    self.good = script;
+                    self.told = None;
+                    self.failing.remove(&label);
+                    let has_news = self.is_new || !self.changed.is_empty();
+                    if has_news || (errors.is_empty() && problems.is_empty()) {
+                        self.is_new = false;
+                        version = Some(checked);
+                    }
+                }
+                Err(error) => {
+                    self.failing.insert(label);
+                    errors.push(error);
+                }
+            },
+            Err(mut error) => {
+                let is_early = self.is_early(judged.as_deref());
+                let uses = |script: &Script| {
+                    let mut files = script.1.engines().into_iter().map(|e| engine_file(&e));
+                    judged.is_some() && files.any(|file| Some(file) == judged)
+                };
+                let is_known = self.told.as_ref() == Some(&error);
+                if !is_early && (!is_known || self.script.as_ref().is_ok_and(uses)) {
+                    self.told = Some(error.clone());
+                    self.failing.insert(label.clone());
+                    for problem in problems.drain(..) {
+                        if !error.diagnostics.contains(&problem) {
+                            error.diagnostics.push(problem);
+                        }
+                    }
+                    errors.push(error);
+                }
+                let good = self.good.clone();
+                match self.check(&good) {
+                    Ok(checked) => match self.load(&checked, player) {
+                        Ok(()) if self.changed.is_empty() => {}
+                        Ok(()) => version = Some(checked),
+                        Err(error) => errors.push(error),
+                    },
+                    // Nothing else would say why the engine is not heard.
+                    Err(_) if !is_early && errors.is_empty() && uses(&good) => {
+                        let message = format!(
+                            "the new engines do not fit what plays, so they wait until {label} is \
+                             fixed"
+                        );
+                        errors.push(Error::new("play_failed", message));
+                    }
+                    Err(_) => {}
                 }
             }
         }
-        self.build = build;
-        problems
+        if !problems.is_empty() {
+            let count = count(problems.len());
+            let message = format!("could not compile {}/: {count}", engines::DIRECTORY);
+            let mut error = Error::new("engine_failed", message);
+            error.diagnostics = problems;
+            errors.push(error);
+        }
+        if player.stop.load(Ordering::Relaxed) {
+            // Stopping makes things fail that are fine.
+            return;
+        }
+
+        self.is_troubled |= !errors.is_empty();
+        for mut error in errors {
+            error.message.push_str("; what played before goes on");
+            let _ = player.lines.send(error.into());
+        }
+        if let Some(version) = version {
+            let is_well = self.failing.is_empty() && self.retry.is_empty();
+            let _ = player.updates.send(Update {
+                version,
+                changed_engines: std::mem::take(&mut self.changed).into_iter().collect(),
+                recovered: is_well && std::mem::take(&mut self.is_troubled),
+            });
+        }
     }
 
-    /// Evaluates and checks the file, and loads the engines it needs into
-    /// `scsynth`. Adds those that it had in another version to `changed`.
-    fn load(&mut self, player: &Player, changed: &mut BTreeSet<String>) -> Result<Version, Error> {
-        let (result, scripts) = self.source.evaluate(&player.stop);
-        self.seen.scripts = scripts;
-        let (evaluation, program) = result?;
-        let version = self.source.check(&evaluation, program, &self.build)?;
+    fn check(&self, script: &Script) -> Result<Version, Error> {
+        let (evaluation, program) = &**script;
+        self.source.check(evaluation, program.clone(), &self.build)
+    }
+
+    /// Whether it is too early to say that the scripts are broken, as they or
+    /// the engines they use have changed again. `judged` counts as unchanged,
+    /// so that this comes to an end.
+    fn is_early(&mut self, judged: Option<&Path>) -> bool {
+        // A file that another save was replacing just now can look broken.
+        self.seen.scripts.go_back_to(&self.settled);
+        let now = self.seen.again(&self.source.root);
+        if now.scripts != self.seen.scripts {
+            self.is_unread = true;
+            return true;
+        }
+        let Ok(script) = &self.script else {
+            return false;
+        };
+        let changed = self.seen.engines.changed(&now.engines);
+        let compiling = self.compiling.as_ref().map(|(file, _)| file);
+        script.1.engines().iter().any(|engine| {
+            let file = engine_file(engine);
+            let is_open =
+                compiling == Some(&file) || self.waiting.contains(&file) || changed.contains(&file);
+            is_open && judged != Some(&*file)
+        })
+    }
+
+    /// Loads the engines that the version needs into `scsynth`.
+    fn load(&mut self, version: &Version, player: &Player) -> Result<(), Error> {
         for (name, engine) in &version.engines {
             let Some(synthdef) = &engine.synthdef else {
                 continue;
@@ -552,9 +761,19 @@ impl Reloader {
             player.loader.load(name, synthdef)?;
             self.loaded.insert(name.clone(), synthdef.clone());
             if is_change {
-                changed.insert(name.clone());
+                self.changed.insert(name.clone());
             }
         }
-        Ok(version)
+        Ok(())
     }
+}
+
+/// The file of an engine, from the library root.
+fn engine_file(name: &str) -> PathBuf {
+    Path::new(engines::DIRECTORY).join(format!("{name}.scd"))
+}
+
+fn is_in(problem: &Diagnostic, file: &Path) -> bool {
+    let of = problem.file.as_ref();
+    of.is_some_and(|name| Path::new(name) == file)
 }

@@ -898,12 +898,16 @@ fn a_sound_plays_again_after_each_save() {
     assert_eq!(session.next_error().code, "sound_not_found");
     save(&library, "engines/blip.scd", &format!("{BLIP}("));
     let error = session.next_error();
-    assert_eq!(error.code, "sound_not_found");
+    assert_eq!(error.code, "engine_failed");
     assert_eq!(problems(&error).len(), 1);
     save(&library, "main.js", &text("0.08"));
     // The engine is still broken, so its last good version plays.
     assert_eq!(session.next_reload().change, Change::Structural);
     next_sounds(&session, 1);
+    // A save that only breaks something is no reason to play again.
+    save(&library, "engines/blip.scd", &format!("{BLIP}(("));
+    assert_eq!(session.next_error().code, "engine_failed");
+    sleep(300);
     let louder = BLIP.replace("amp = 0.1", "amp = 0.2");
     save(&library, "engines/blip.scd", &louder);
     let reload = session.next_reload();
@@ -944,20 +948,296 @@ fn a_save_starts_a_batch_over() {
     assert!((0.1..0.35).contains(&wait), "{wait}");
 }
 
-#[test]
-fn stopping_ends_a_compile_that_hangs() {
-    let library = library("export default pattern({ bpm: 240 }, [sound('hold').play('x...')])");
-    // Notes the process ID of each `sclang`.
+/// Makes `sclang` note its process ID whenever it is started.
+fn note_compilers(library: &TempDir) {
     let path = library.path().join("stand-ins/sclang");
     let script = fs::read_to_string(&path).unwrap();
     let pids = library.path().join("pids");
     let note = format!("#!/bin/sh\necho $$ >> '{}'", pids.display());
     fs::write(&path, script.replace("#!/bin/sh", &note)).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
+/// The process ID of each `sclang` so far.
+fn compilers(library: &TempDir) -> Vec<String> {
+    let pids = fs::read_to_string(library.path().join("pids")).unwrap();
+    pids.lines().map(str::to_owned).collect()
+}
+
+/// An engine whose compile is given up after 10 seconds.
+const HANGING: &str = "loop { }";
+
+#[track_caller]
+fn assert_is_hanging(error: &Error, engine: &str) {
+    assert_eq!(error.code, "engine_failed");
+    let found = problems(error);
+    let expected = format!("engines/{engine}.scd: error: stopped compiling after 10 seconds");
+    assert!(
+        found.len() == 1 && found[0].starts_with(&expected),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_compile_that_hangs_holds_up_neither_saves_nor_its_error() {
+    // The first voice sounds all the time.
+    let text = |id: u32| {
+        format!(
+            "export default pattern({{ bpm: 60 }}, [
+                sound('hold', {{ id: {id}, amp: 0.001 }}, {{ duration: 60 }})
+                    .play('x... .... .... ....'),
+            ])"
+        )
+    };
+    let library = library(&text(1));
+    note_compilers(&library);
+    let mut session = Session::start(&library, &request(Preview::Stereo));
+    let asker = Asker::new(&session);
+    session.wait_for_bar((1, 1));
+    sleep(200);
+    let voice = session.voices()[0].id;
+
+    // The engine that plays, so it matters to every version of the pattern.
+    save(&library, "engines/hold.scd", HANGING);
+    let broken = Instant::now();
+    sleep(100);
+    let mut slowest = Duration::ZERO;
+    let mut id = 1;
+    let error = 'saves: loop {
+        id += 1;
+        if id == 5 {
+            // So is what is wrong with the pattern.
+            save(&library, "main.js", "nothing()");
+            assert_eq!(problems(&session.next_error()).len(), 1);
+        }
+        let saved = Instant::now();
+        save(&library, "main.js", &text(id));
+        while asker.control(voice, "id") != Some(f64::from(id)) {
+            assert!(saved.elapsed() < LIMIT, "{id}");
+        }
+        slowest = slowest.max(saved.elapsed());
+        loop {
+            match session.next() {
+                Line::Reload(reload) => {
+                    assert_eq!(reload.change, Change::Parameter);
+                    break;
+                }
+                Line::Bar { .. } => {}
+                Line::Error {
+                    code,
+                    message,
+                    diagnostics,
+                } => {
+                    let mut error = Error::new(code, message);
+                    error.diagnostics = diagnostics;
+                    break 'saves error;
+                }
+                line => panic!("{line:?}"),
+            }
+        }
+        assert!(broken.elapsed() < Duration::from_secs(14), "{id}");
+        sleep(400);
+    };
+    println!("the slowest of {id} took {slowest:?}");
+    assert!(id > 10, "{id}");
+    assert_is_hanging(&error, "hold");
+    assert_eq!(session.next_reload().change, Change::Parameter);
+
+    // It is neither compiled nor reported again.
+    let count = compilers(&library).len();
+    for _ in 0..3 {
+        id += 1;
+        save(&library, "main.js", &text(id));
+        assert_eq!(session.next_reload().change, Change::Parameter);
+        sleep(300);
+    }
+    assert_eq!(compilers(&library).len(), count);
+    save(&library, "engines/hold.scd", HOLD);
+    assert_eq!(session.next_reload().change, Change::None);
+    let lines = session.finish(Reason::Interrupted);
+    assert_only_bars(&lines);
+}
+
+#[test]
+fn an_engine_that_hangs_is_reported_even_if_it_keeps_changing() {
+    let library = library("export default pattern({ bpm: 240 }, [sound('hold').play('x...')])");
     let mut session = Session::start(&library, &request(Preview::Digitakt));
     session.wait_for_bar((1, 1));
-    save(&library, "engines/hold.scd", "loop { }");
+    // One that was fixed meanwhile is not reported.
+    save(&library, "engines/hold.scd", HANGING);
+    sleep(2000);
+    let louder = HOLD.replace("amp = 0.1", "amp = 0.2");
+    save(&library, "engines/hold.scd", &louder);
+    assert_eq!(session.next_reload().change, Change::Engine);
+
+    let broken = Instant::now();
+    let error = 'saves: loop {
+        let text = format!("{HANGING} // {:?}", broken.elapsed());
+        save(&library, "engines/hold.scd", &text);
+        // Two seconds.
+        for _ in 0..2 {
+            match session.next() {
+                Line::Bar { .. } => {}
+                Line::Error {
+                    code,
+                    message,
+                    diagnostics,
+                } => {
+                    let mut error = Error::new(code, message);
+                    error.diagnostics = diagnostics;
+                    break 'saves error;
+                }
+                line => panic!("{line:?}"),
+            }
+        }
+        assert!(broken.elapsed() < Duration::from_secs(28));
+    };
+    assert_is_hanging(&error, "hold");
+    let lines = session.finish(Reason::Interrupted);
+    assert_only_bars(&lines);
+}
+
+#[test]
+fn only_engines_that_changed_are_compiled() {
+    let library = library("export default pattern({ bpm: 240 }, [sound('hold').play('x...')])");
+    note_compilers(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_bar((1, 1));
+    save(&library, "engines/deaf.scd", HANGING);
+    assert_is_hanging(&session.next_error(), "deaf");
+    let count = compilers(&library).len();
+
+    let saved = Instant::now();
+    let louder = HOLD.replace("amp = 0.1", "amp = 0.2");
+    save(&library, "engines/hold.scd", &louder);
+    let reload = session.next_reload();
+    assert_eq!(
+        (reload.change, &*reload.engines),
+        (Change::Engine, &["hold".into()][..])
+    );
+    let took = saved.elapsed();
+    println!("it took {took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    // Another one that is broken is reported alone.
+    save(&library, "engines/blip.scd", "oops");
+    let found = problems(&session.next_error());
+    assert!(
+        found.len() == 1 && found[0].starts_with("engines/blip.scd:"),
+        "{found:?}"
+    );
+    // One was started after the one that hung, and is still used.
+    assert_eq!(compilers(&library).len(), count + 1);
+
+    // All is well once none of them is broken, which includes one that is gone.
+    save(&library, "engines/blip.scd", BLIP);
+    sleep(1000);
+    fs::remove_file(library.path().join("engines/deaf.scd")).unwrap();
+    assert_eq!(session.next_reload().change, Change::None);
+    let lines = session.finish(Reason::Interrupted);
+    assert_only_bars(&lines);
+}
+
+#[test]
+fn engines_are_compiled_after_all_once_sclang_works_again() {
+    let text = "export default pattern({ bpm: 240 }, [sound('hold').play('x...')])";
+    let library = library(text);
+    note_compilers(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_bar((1, 1));
+    let path = library.path().join("stand-ins/sclang");
+    let working = fs::read_to_string(&path).unwrap();
+    fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+    // The one that is kept for the next compile.
+    let pid = compilers(&library).pop().unwrap();
+    let mut kill = Command::new("/bin/kill");
+    assert!(kill.args(["-9", &pid]).status().unwrap().success());
+    let louder = HOLD.replace("amp = 0.1", "amp = 0.2");
+    save(&library, "engines/hold.scd", &louder);
+    assert_eq!(session.next_error().code, "sclang_failed");
+    fs::write(&path, working).unwrap();
+    // Any save is a reason to try again.
+    save(&library, "main.js", &format!("// New.\n{text}"));
+    assert_eq!(session.next_reload().change, Change::Engine);
+    let lines = session.finish(Reason::Interrupted);
+    assert_only_bars(&lines);
+}
+
+#[test]
+fn a_broken_pattern_does_not_hold_up_engines() {
+    let text = |sound: &str, steps: &str| {
+        format!("export default pattern({{ bpm: 240 }}, [sound('hold', {sound}).play('{steps}')])")
+    };
+    let library = library(&text("{ id: 1 }", "x..."));
+    let pattern = evaluated(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    let asker = Asker::new(&session);
+    session.wait_for_bar((1, 1));
+    // The control tells the versions of the engine apart.
+    let version = |number: u32| {
+        HOLD.replace("id = 0|", &format!("id = 0, version = {number}|"))
+            .replace("(specs: (", "(specs: (version: [0, 9], ")
+    };
+    // One that cannot be evaluated, and one that does not fit the engine.
+    let broken = ["nothing()".to_owned(), text("{ id: 5000 }", "x...")];
+    for (text, number) in broken.iter().zip([2, 3]) {
+        save(&library, "main.js", text);
+        let error = session.next_error();
+        assert_eq!(problems(&error).len(), 1, "{error}");
+        save(&library, "engines/hold.scd", &version(number));
+        if number == 3 {
+            // Still so with the new engine.
+            assert_eq!(problems(&session.next_error()), problems(&error));
+        }
+        let reload = session.next_reload();
+        assert_eq!(reload.change, Change::Engine);
+        assert_eq!(reload.engines, ["hold"]);
+        let told = osc::now();
+        let voice = loop {
+            sleep(10);
+            let now = osc::now();
+            let mut voices = session.voices().into_iter();
+            if let Some(voice) = voices
+                .find(|v| apart(told, v.due) > 0.0 && (0.05..0.15).contains(&apart(v.due, now)))
+            {
+                break voice;
+            }
+        };
+        assert_eq!(voice.controls["id"], 1.0);
+        let found = asker.control(voice.id, "version");
+        assert_eq!(found, Some(f64::from(number)));
+    }
+    save(&library, "main.js", &text("{ id: 1 }", "x..."));
+    assert_eq!(session.next_reload().change, Change::None);
+
+    // One that does not fit what plays has to wait, and says so.
+    save(&library, "main.js", "nothing()");
+    session.next_error();
+    save(&library, "engines/hold.scd", &HOLD.replace("id", "name"));
+    let error = session.next_error();
+    assert_eq!(error.code, "play_failed");
+    assert!(error.message.contains("wait until main.js is fixed"));
+    sleep(500);
+    let saved = osc::now();
+    save(&library, "main.js", &text("{ name: 3 }", "x."));
+    assert_eq!(session.next_reload().change, Change::Engine);
+    assert_eq!(session.next_reload().change, Change::Structural);
+    session.wait_for_bar((2, 1));
+    let lines = session.finish(Reason::Interrupted);
+    assert_only_bars(&lines);
+    let voices = session.voices();
+    let end = voices.iter().position(|v| v.controls.contains_key("name"));
+    let (before, after) = voices.split_at(end.unwrap());
+    assert_plays_in_turn(before, &[(None, pattern)]);
+    assert!(apart(saved, after[0].due) < 1.3);
+}
+
+#[test]
+fn stopping_ends_a_compile_that_hangs() {
+    let library = library("export default pattern({ bpm: 240 }, [sound('hold').play('x...')])");
+    note_compilers(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_bar((1, 1));
+    save(&library, "engines/hold.scd", HANGING);
     // It is still compiling, and the pattern goes on.
     session.wait_for_bar((4, 1));
     let stopped = Instant::now();
@@ -968,9 +1248,9 @@ fn stopping_ends_a_compile_that_hangs() {
         stopped.elapsed()
     );
     assert_only_bars(&lines);
-    let pids = fs::read_to_string(pids).unwrap();
+    let pids = compilers(&library);
     assert!(!pids.is_empty());
-    for pid in pids.lines() {
+    for pid in &pids {
         let mut kill = Command::new("/bin/sh");
         kill.args(["-c", "kill -0 \"$0\" 2>/dev/null", pid]);
         assert!(!kill.status().unwrap().success(), "sclang {pid} is running");

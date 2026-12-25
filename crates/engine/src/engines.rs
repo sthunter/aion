@@ -144,9 +144,24 @@ impl Compiler {
     pub fn build(&mut self) -> Result<Build, Error> {
         let mut build = Build::default();
         let files = engine_files(&self.root)?;
-        if files.is_empty() {
-            return Ok(build);
+        for file in files {
+            let (engine, diagnostics) = self.build_file(&file)?;
+            build.engines.extend(engine);
+            build.diagnostics.extend(diagnostics);
         }
+        Ok(build)
+    }
+
+    /// Like [`Compiler::build`] for one engine, given from the library root.
+    /// There is no engine if the file cannot have one because of its name.
+    pub(crate) fn build_file(
+        &mut self,
+        file: &Path,
+    ) -> Result<(Option<Engine>, Vec<Diagnostic>), Error> {
+        let name = match engine_name(file) {
+            Ok(name) => name,
+            Err(diagnostic) => return Ok((None, vec![diagnostic])),
+        };
         let root = self.root.canonicalize().map_err(|e| {
             Error::new(
                 "library_unreadable",
@@ -154,29 +169,19 @@ impl Compiler {
             )
         })?;
         let cache = Cache::open(&root)?;
-        for file in files {
-            let name = match engine_name(&file) {
-                Ok(name) => name,
-                Err(diagnostic) => {
-                    build.diagnostics.push(diagnostic);
-                    continue;
-                }
-            };
-            let (status, specs, synthdef) = match self.compile(&root, &file, &name, &cache)? {
-                Ok((status, (specs, synthdef))) => (status, Some(specs), Some(synthdef)),
-                Err(diagnostics) => {
-                    build.diagnostics.extend(diagnostics);
-                    (Status::Failed, None, None)
-                }
-            };
-            build.engines.push(Engine {
-                name,
-                status,
-                specs,
-                synthdef,
-            });
-        }
-        Ok(build)
+        let engine = |status, specs, synthdef| Engine {
+            name: name.clone(),
+            status,
+            specs,
+            synthdef,
+        };
+        Ok(match self.compile(&root, file, &name, &cache)? {
+            Ok((status, (specs, synthdef))) => (
+                Some(engine(status, Some(specs), Some(synthdef))),
+                Vec::new(),
+            ),
+            Err(diagnostics) => (Some(engine(Status::Failed, None, None)), diagnostics),
+        })
     }
 
     /// `file` is relative to `root`, which must be absolute because `sclang`
@@ -210,8 +215,9 @@ impl Compiler {
             let answer = self.worker.compile(&path, def.path())?;
 
             // `sclang` read the file by itself, so make sure that it got this
-            // version.
+            // version. But another one could take as long again.
             match std::fs::read(&path) {
+                _ if matches!(answer, Err(Lost::TimedOut)) => {}
                 Ok(now) if now == source => {}
                 Ok(now) => {
                     source = now;
