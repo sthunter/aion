@@ -42,6 +42,17 @@ const DIVIDED: &str = r#"SynthDef(\divided, { |out = 0, amp = 0.5, seed = 0, gat
 }, metadata: (specs: (top: [0, 1], by: [0, 1])))
 "#;
 
+/// Plays `unit` and never ends.
+fn endless(name: &str, unit: &str) -> String {
+    format!(
+        r#"SynthDef(\{name}, {{ |out = 0, amp = 0.5, seed = 0, gate = 1|
+	RandSeed.ir(1, seed);
+	Out.ar(out, {unit} * amp ! 2);
+}})
+"#
+    )
+}
+
 const RATE: f64 = 48000.0;
 
 fn library(js: &str) -> TempDir {
@@ -350,6 +361,49 @@ fn a_sound_that_never_ends_stops_at_the_cap() {
         sound.warnings[0].contains("10 seconds after its start"),
         "{sound:?}"
     );
+}
+
+/// `scsynth` 3.14.1 crashes if one of these units still runs when it quits.
+#[test]
+fn units_that_still_run_at_the_cap_do_not_crash_the_export() {
+    let dir = library(
+        r#"export const limited = sound("limited", {}, { duration: 0.5 })
+export const delayed = sound("delayed", {}, { duration: 0.5 })
+"#,
+    );
+    for (name, unit) in [
+        ("limited", "Limiter.ar(SinOsc.ar(440, 0, 0.5), 0.9)"),
+        ("delayed", "DelayN.ar(SinOsc.ar(440), 0.1, 0.1)"),
+    ] {
+        let path = dir.path().join(format!("engines/{name}.scd"));
+        fs::write(path, endless(name, unit)).unwrap();
+    }
+    let sounds = export_all(dir.path(), Profile::Digitakt1);
+    assert_eq!(sounds.len(), 2);
+    for sound in sounds {
+        // The voice is freed only after the last frame and the last look at it.
+        let wav = Wav::read(dir.path(), &sound.name);
+        assert_near(wav.seconds(), 10.5, 0.001);
+        assert_near(wav.peak_between(10.4, 10.49), wav.peak(), 0.001);
+        assert_eq!(sound.warnings.len(), 1);
+        assert!(
+            sound.warnings[0].contains("was cut off 10 seconds after its release"),
+            "{sound:?}"
+        );
+    }
+}
+
+#[test]
+fn a_delay_that_does_not_fit_in_memory_is_reported_as_that() {
+    let dir = library(r#"export const a = sound("huge")"#);
+    let huge = endless("huge", "DelayN.ar(SinOsc.ar(440), 2000, 0.1)");
+    fs::write(dir.path().join("engines/huge.scd"), huge).unwrap();
+    let (exported, diagnostics) = try_export(dir.path(), None, Profile::Digitakt1).unwrap();
+    assert_eq!(exported.failed, ["a"]);
+    assert_eq!(diagnostics.len(), 1);
+    let message = &diagnostics[0].message;
+    assert!(message.contains("DelayN_Ctor: alloc failed"), "{message}");
+    assert!(!message.contains("crashed"), "{message}");
 }
 
 #[test]

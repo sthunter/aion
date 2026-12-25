@@ -59,7 +59,7 @@ pub fn render(scsynth: &Path, voice: &Voice) -> Result<Rendered, String> {
     let directory =
         Scratch::new("render").map_err(|e| format!("could not make a temporary folder: {e}"))?;
     let (samples, posted) = play(scsynth, &directory, &score(voice), voice.length)?;
-    // The tree is the last thing that the score asks for.
+    // The score asks for it once.
     let tree = trees(&posted)
         .last()
         .ok_or("scsynth did not play the score to its end")?;
@@ -204,9 +204,12 @@ fn run(scsynth: &Path, directory: &Path, length: f64) -> Result<String, String> 
         return Ok(posted);
     }
     if let Some(signal) = status.signal() {
+        // What it complained about before may be the reason.
+        let problem =
+            problem(&posted).map(|problem| format!("; before that it reported: {problem}"));
         return Err(format!(
-            "scsynth crashed (signal {signal}); the engine may need more than the 8 MB that \
-             scsynth has for delays and reverbs, so try shorter ones"
+            "scsynth crashed (signal {signal}){}",
+            problem.unwrap_or_default()
         ));
     }
     let last = posted.lines().rev().find(|line| !line.trim().is_empty());
@@ -350,10 +353,15 @@ fn score(voice: &Voice) -> Vec<u8> {
         let release = [Arg::Int(GROUP), Arg::Text("gate"), Arg::Float(0.0)];
         score.extend(bundle(time, message("/n_set", &release)));
     }
-    // Rendering ends at the last bundle. This one prints whether the voice is
-    // still there.
+    // This prints whether the voice is still there.
     let tree = [Arg::Int(GROUP), Arg::Int(0)];
     score.extend(bundle(voice.length, message("/g_dumpTree", &tree)));
+    // Rendering ends at the last bundle. `scsynth` 3.14.1 crashes if some units
+    // still run then, so this frees the voice. It comes after the frames that
+    // are kept, and in a later block than the tree, which is printed after all
+    // of its own block's bundles.
+    let free = message("/g_freeAll", &[Arg::Int(GROUP)]);
+    score.extend(bundle(voice.length + seconds(2 * BLOCK), free));
     score
 }
 
