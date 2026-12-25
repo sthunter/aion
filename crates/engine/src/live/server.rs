@@ -245,8 +245,8 @@ impl Server {
         self.socket.try_clone()
     }
 
-    fn send(&self, message: &[u8]) -> Result<(), Error> {
-        self.socket.send(message).map(drop).map_err(failed)
+    pub fn send(&self, packet: &[u8]) -> Result<(), Error> {
+        self.socket.send(packet).map(drop).map_err(failed)
     }
 
     /// Asks for a reply once everything sent before is done. Returns the number

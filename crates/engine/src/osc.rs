@@ -46,6 +46,20 @@ fn padded(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
+/// Encodes messages that take effect together, at an OSC time: the seconds in
+/// the upper 32 bits, and their fraction in the lower. [`NOW`] is at once.
+pub fn bundle(time: u64, messages: &[Vec<u8>]) -> Vec<u8> {
+    let mut bundle = text("#bundle");
+    bundle.extend(time.to_be_bytes());
+    for message in messages {
+        bundle.extend((message.len() as i32).to_be_bytes());
+        bundle.extend(message);
+    }
+    bundle
+}
+
+pub const NOW: u64 = 1;
+
 /// A received message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {

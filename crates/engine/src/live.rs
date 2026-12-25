@@ -16,7 +16,7 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::osc::{Message, Value};
 use crate::pattern::Params;
-use crate::render::{problem, start_voice};
+use crate::render::problem;
 use crate::report::Error;
 use crate::supercollider::Installation;
 use server::{ANSWER, Heard, Server, Settings, answers, describe_failure};
@@ -24,9 +24,6 @@ use server::{ANSWER, Heard, Server, Settings, answers, describe_failure};
 /// Environment variable that mutes the hardware output, unless it is empty or
 /// `0`. Everything else works as usual, the reported levels too.
 pub const SILENT_VAR: &str = "AION_SILENT";
-
-/// The first node ID for voices. The IDs below are for the safety bus.
-const FIRST_VOICE: i32 = 1000;
 
 /// How long to wait before each attempt to start `scsynth` again. A device that
 /// was just unplugged can take a moment to go away.
@@ -83,7 +80,8 @@ pub struct Live {
     supervisor: Option<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
     silent: bool,
-    next_voice: AtomicI32,
+    /// The number of voices so far.
+    voices: AtomicI32,
 }
 
 /// The way to the `scsynth` that runs now.
@@ -137,7 +135,7 @@ impl Live {
             supervisor: Some(supervisor),
             stopping,
             silent,
-            next_voice: AtomicI32::new(FIRST_VOICE),
+            voices: AtomicI32::new(0),
         };
         Ok((live, received))
     }
@@ -169,8 +167,8 @@ impl Live {
     pub fn play(&self, engine: &str, params: &Params, seed: u32) -> Option<i32> {
         let link = lock(&self.link);
         let link = link.as_ref()?;
-        let id = self.next_voice.fetch_add(1, Ordering::Relaxed);
-        let voice = start_voice(engine, id, bus::VOICE_GROUP, bus::VOICE_BUS, seed, params);
+        let id = bus::voice_id(self.voices.fetch_add(1, Ordering::Relaxed));
+        let voice = bus::voice(engine, id, seed, params);
         link.socket.send(&voice).ok()?;
         Some(id)
     }
@@ -270,7 +268,14 @@ impl Supervisor {
                 }
             }
             match server.next()? {
-                Some(Heard::Message(message)) => self.hear(&message),
+                Some(Heard::Message(message)) => {
+                    if let Some(packet) = bus::clean_up(&message) {
+                        // It fails only if scsynth just died, which the next
+                        // round notices.
+                        let _ = server.send(&packet);
+                    }
+                    self.hear(&message);
+                }
                 Some(Heard::Posted(line)) => {
                     if let Some(problem) = problem(&line) {
                         self.tell(Event::Problem(problem.to_owned()));

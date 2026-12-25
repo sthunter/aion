@@ -60,6 +60,14 @@ const PROBE: &str = r#"SynthDef(\probe, { |out = 0, amp = 0, seed = 0, gate = 1,
 }, metadata: (specs: (voices: [0, 1000])))
 "#;
 
+/// When it ends, it frees the group that it is in and everything else there.
+const GREEDY: &str = r#"SynthDef(\greedy, { |out = 0, amp = 0, seed = 0, gate = 1|
+	RandSeed.ir(1, seed);
+	Line.kr(0, 1, 0.1, doneAction: 14);
+	Out.ar(out, SinOsc.ar(440, 0, amp) ! 2);
+})
+"#;
+
 const RATE: usize = 48000;
 
 fn installation() -> Installation {
@@ -70,10 +78,11 @@ fn installation() -> Installation {
     }
 }
 
-/// The compiled test engines, `tone` and `probe`.
+/// The compiled test engines.
 struct Defs {
     tone: Vec<u8>,
     probe: Vec<u8>,
+    greedy: Vec<u8>,
     /// For the files of a test.
     dir: TempDir,
 }
@@ -83,12 +92,14 @@ fn defs() -> Defs {
     fs::create_dir(dir.path().join("engines")).unwrap();
     fs::write(dir.path().join("engines/tone.scd"), TONE).unwrap();
     fs::write(dir.path().join("engines/probe.scd"), PROBE).unwrap();
+    fs::write(dir.path().join("engines/greedy.scd"), GREEDY).unwrap();
     let build = Compiler::new(dir.path(), &installation(), Limits::default()).build();
     assert_eq!(build.unwrap().diagnostics, []);
     let compiled = |name: &str| fs::read(dir.path().join(".cache").join(name)).unwrap();
     Defs {
         tone: compiled("tone.scsyndef"),
         probe: compiled("probe.scsyndef"),
+        greedy: compiled("greedy.scsyndef"),
         dir,
     }
 }
@@ -262,6 +273,7 @@ fn boot(defs: &Defs) -> (Live, Receiver<Event>) {
     let (live, events) = try_boot(&config(None), &installation()).unwrap();
     live.load("tone", &defs.tone).unwrap();
     live.load("probe", &defs.probe).unwrap();
+    live.load("greedy", &defs.greedy).unwrap();
     (live, events)
 }
 
@@ -295,6 +307,49 @@ fn expect_tone(events: &Receiver<Event>) {
         }
         _ => None,
     });
+}
+
+/// Waits until every voice but `left` of them has ended, together with
+/// everything that was made for it.
+#[track_caller]
+fn expect_voices(live: &Live, left: i32) {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket
+        .connect((Ipv4Addr::LOCALHOST, live.port().unwrap()))
+        .unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        socket.send(&message("/status", &[])).unwrap();
+        let mut packet = [0; 4096];
+        let size = socket.recv(&mut packet).unwrap();
+        let status = parse(&packet[..size]).unwrap();
+        let count = |at: usize| status.args[at].int().unwrap();
+        // Besides the voices, there are the master synth, the root group and
+        // the group of all voices.
+        let (synths, groups) = (count(2) - 1, count(3) - 2);
+        if (synths, groups) == (left, left) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{synths} synths and {groups} groups, not {left}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Stops the server. It must have had nothing to report but levels.
+#[track_caller]
+fn assert_no_problems(live: Live, events: &Receiver<Event>) {
+    drop(live);
+    let rest: Vec<_> = events
+        .iter()
+        .filter(|event| !matches!(event, Event::Levels(_)))
+        .collect();
+    assert_eq!(rest, []);
 }
 
 /// Records half a second of the hardware output and of the voices, as another
@@ -420,6 +475,18 @@ fn a_voice_that_cannot_play_is_reported() {
         _ => None,
     });
     assert!(problem.contains("not found"), "{problem}");
+    // Nothing is left of it, and nothing else is reported: scsynth has a second
+    // line about the missing SynthDef.
+    expect_voices(&live, 0);
+    drop(live);
+    for event in events {
+        let about_synthdef =
+            matches!(&event, Event::Problem(problem) if problem.contains("SynthDef"));
+        assert!(
+            about_synthdef || matches!(event, Event::Levels(_)),
+            "{event:?}"
+        );
+    }
 }
 
 #[test]
@@ -445,13 +512,36 @@ fn a_crash_is_reported_and_the_server_comes_back() {
     assert_muted(&live, &defs);
 
     // It quits by itself, with its voice and the master synth still running.
-    drop(live);
+    assert_no_problems(live, &events);
     assert!(!is_running(second));
-    let rest: Vec<_> = events.iter().collect();
-    assert!(
-        rest.iter().all(|event| matches!(event, Event::Levels(_))),
-        "{rest:?}"
-    );
+}
+
+#[test]
+fn a_voice_that_frees_its_group_affects_no_other_voice() {
+    let defs = defs();
+    let (live, events) = boot(&defs);
+    let tone = params(&[("length", 60.0)]);
+    live.play("tone", &tone, 0).unwrap();
+    live.play("greedy", &Params::new(), 0).unwrap();
+    // The voice that was already there still sounds.
+    expect_voices(&live, 1);
+    assert_muted(&live, &defs);
+    // Later voices play as well.
+    live.play("tone", &tone, 0).unwrap();
+    expect_voices(&live, 2);
+    assert_no_problems(live, &events);
+}
+
+#[test]
+fn voices_leave_nothing_behind() {
+    let defs = defs();
+    let (live, events) = boot(&defs);
+    for _ in 0..50 {
+        live.play("tone", &params(&[("length", 0.1)]), 0).unwrap();
+        live.play("greedy", &Params::new(), 0).unwrap();
+    }
+    expect_voices(&live, 0);
+    assert_no_problems(live, &events);
 }
 
 #[test]

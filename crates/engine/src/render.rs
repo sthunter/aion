@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::osc::{Arg, message};
+use crate::osc::{self, Arg, message};
 use crate::pattern::Params;
 use crate::process::Scratch;
 use crate::wav::{self, FloatWav};
@@ -217,10 +217,7 @@ fn score(voice: &Voice) -> Vec<u8> {
 /// One entry of a score: a bundle of one message, after its size.
 fn bundle(seconds: f64, message: Vec<u8>) -> Vec<u8> {
     let time = (seconds * (1u64 << 32) as f64) as u64;
-    let mut body = b"#bundle\0".to_vec();
-    body.extend(time.to_be_bytes());
-    body.extend((message.len() as i32).to_be_bytes());
-    body.extend(message);
+    let body = osc::bundle(time, &[message]);
     let mut entry = (body.len() as i32).to_be_bytes().to_vec();
     entry.extend(body);
     entry
