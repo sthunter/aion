@@ -96,7 +96,8 @@ pub(crate) enum GivenSpec {
 pub(crate) struct SpecFields {
     pub min: Number,
     pub max: Number,
-    pub warp: crate::engines::Warp,
+    /// The name of the warp, or its curve.
+    pub warp: Number,
     pub units: String,
 }
 

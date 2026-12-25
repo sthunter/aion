@@ -371,6 +371,104 @@ fn a_syntax_error_reports_its_line_and_keeps_the_cache() {
 }
 
 #[test]
+fn error_lines_do_not_depend_on_line_ends() {
+    // An error in each way that a line is found, after a comment and a string
+    // that go over several lines.
+    let start = "/* a\n\nb */ ~a = \"c\nd\"; // 'e\n(";
+    let after = |source: String| source.replacen('(', start, 1);
+    for (source, message) in [
+        (
+            after(broken("LPF.ar(sig, tone)", "LPF.ar(sig, tune)")),
+            "Variable 'tune' not defined",
+        ),
+        (after(broken("LPF.ar(", "LFP.ar(")), "Class LFP not defined"),
+        (after(broken("= LPF", "= = LPF")), "syntax error"),
+        (
+            after(broken("sig, tone)", "sig, tone.dubble)")),
+            "message 'dubble' not understood",
+        ),
+        (after(broken("tone: \\freq", "")), "has no spec"),
+    ] {
+        let expected = if message == "has no spec" { 7 } else { 11 };
+        for end in ["\n", "\r\n", "\r"] {
+            assert_problem(&source.replace('\n', end), Some(expected), message);
+        }
+    }
+
+    // An error at the very end.
+    for end in ["\n", "\r\n", "\r"] {
+        let source = "SynthDef(\\noise, {\n\n".replace('\n', end);
+        assert_problem(&source, Some(3), "unexpected end of file");
+    }
+}
+
+#[test]
+fn an_engine_with_other_line_ends_compiles() {
+    let build = |source: &str| {
+        let dir = library(&[("engines/noise.scd", source)]);
+        let build = compiler(dir.path()).build().unwrap();
+        assert_eq!(build.diagnostics, []);
+        let synthdef = fs::read(dir.path().join(".cache/noise.scsyndef")).unwrap();
+        (build.engines, synthdef)
+    };
+    let expected = build(NOISE);
+    for end in ["\r\n", "\r"] {
+        assert!(build(&NOISE.replace('\n', end)) == expected, "{end:?}");
+    }
+}
+
+#[test]
+fn a_spec_with_an_unusable_warp_is_reported() {
+    for (warp, shown) in [
+        ("inf", "inf"),
+        ("-inf", "-inf"),
+        ("0/0", "nan"),
+        ("Warp", "Warp"),
+    ] {
+        assert_problem(
+            &broken("tone: \\freq", &format!("tone: [20, 1000, {warp}]")),
+            Some(3),
+            &format!("the spec of control \"tone\" has the warp {shown}; use a finite number"),
+        );
+    }
+    assert_problem(
+        &broken("tone: \\freq", "tone: [20, inf, inf]"),
+        Some(3),
+        r#"goes from 20 to inf, but both ends must be finite numbers; write it as [20, max, warp, 0, 800, ""]"#,
+    );
+    // The step and the default of a spec are not used.
+    let source = broken("tone: \\freq", "tone: [20, 1000, \\cos, inf, inf]");
+    let dir = library(&[("engines/noise.scd", &source)]);
+    let build = compiler(dir.path()).build().unwrap();
+    assert_eq!(build.diagnostics, []);
+    let specs = build.engines[0].specs.as_ref().unwrap();
+    assert_eq!(specs["tone"], spec(20.0, 1000.0, named("cos"), 800.0, ""));
+}
+
+#[test]
+fn every_usable_warp_is_stored() {
+    for (given, stored) in [
+        ("\\lin", named("lin")),
+        ("\\linear", named("lin")),
+        ("\\exp", named("exp")),
+        ("\\exponential", named("exp")),
+        ("\\amp", named("amp")),
+        ("\\db", named("db")),
+        ("\\sin", named("sin")),
+        ("\\cos", named("cos")),
+        ("3", Warp::Curve(3.0)),
+        ("0", named("lin")),
+    ] {
+        let source = broken("tone: \\freq", &format!("tone: [20, 1000, {given}]"));
+        let dir = library(&[("engines/noise.scd", &source)]);
+        let build = compiler(dir.path()).build().unwrap();
+        assert_eq!(build.diagnostics, [], "{given}");
+        let specs = build.engines[0].specs.as_ref().unwrap();
+        assert_eq!(specs["tone"].warp, stored, "{given}");
+    }
+}
+
+#[test]
 fn errors_while_building_the_synthdef_are_reported() {
     assert_problem(
         &broken("LPF.ar(sig, tone)", "LPF.ar(sig, tone.dubble)"),

@@ -26,7 +26,8 @@
 	var describeSpec = { |given|
 		var spec = try { given.asSpec };
 		if (spec.isKindOf(ControlSpec)) {
-			var warp = spec.warp.asSpecifier;
+			// Nil for a warp class without a name.
+			var warp = spec.warp.asSpecifier ? spec.warp.class.name;
 			object.([
 				\min, number.(spec.minval),
 				\max, number.(spec.maxval),

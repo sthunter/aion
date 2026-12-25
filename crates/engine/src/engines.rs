@@ -23,6 +23,9 @@ use cache::Cache;
 pub const DIRECTORY: &str = "engines";
 pub const CACHE_DIRECTORY: &str = ".cache";
 
+/// The warps that SuperCollider has a name for.
+const WARPS: [&str; 6] = ["lin", "exp", "amp", "db", "sin", "cos"];
+
 /// Controls that Aion sets itself, so sounds cannot.
 pub const RESERVED: [&str; 3] = ["out", "seed", "gate"];
 
@@ -40,6 +43,18 @@ pub struct ParamSpec {
     /// does not set the parameter.
     pub default: f64,
     pub units: String,
+}
+
+impl Warp {
+    /// `None` for a curve that is not finite and for a warp without a name.
+    fn from_sclang(warp: &Number) -> Option<Self> {
+        match warp {
+            Number::Finite(curve) => Some(Warp::Curve(*curve)),
+            Number::Other(name) => WARPS
+                .contains(&name.as_str())
+                .then(|| Warp::Named(name.clone())),
+        }
+    }
 }
 
 impl ParamSpec {
@@ -388,18 +403,7 @@ fn check_control(control: &Control) -> Result<ParamSpec, String> {
         ));
     };
     let spec = match &control.spec {
-        Some(GivenSpec::Valid(SpecFields {
-            min: Number::Finite(min),
-            max: Number::Finite(max),
-            warp,
-            units,
-        })) => ParamSpec {
-            min: *min,
-            max: *max,
-            warp: warp.clone(),
-            default,
-            units: units.clone(),
-        },
+        Some(GivenSpec::Valid(fields)) => check_spec(name, default, fields)?,
         // The contract asks for a spec for every control but this one.
         None if name == "amp" => ParamSpec {
             min: 0.0,
@@ -412,28 +416,6 @@ fn check_control(control: &Control) -> Result<ParamSpec, String> {
             return Err(format!(
                 "control {name:?} has no spec; add one to the SynthDef, as in \
                  metadata: (specs: ({name}: [0, 1, \\lin, 0, {default}]))"
-            ));
-        }
-        Some(GivenSpec::Valid(SpecFields {
-            min,
-            max,
-            warp,
-            units,
-        })) => {
-            // Keeps the end that is fine.
-            let end = |number: &Number, name: &str| match number {
-                Number::Finite(number) => number.to_string(),
-                Number::Other(_) => name.to_owned(),
-            };
-            let warp = match warp {
-                Warp::Named(warp) => format!("\\{warp}"),
-                Warp::Curve(curve) => curve.to_string(),
-            };
-            return Err(format!(
-                "the spec of control {name:?} goes from {min} to {max}, but both ends must be \
-                 finite numbers; write it as [{}, {}, {warp}, 0, {default}, {units:?}]",
-                end(min, "min"),
-                end(max, "max"),
             ));
         }
         Some(GivenSpec::Invalid(_)) => {
@@ -450,4 +432,46 @@ fn check_control(control: &Control) -> Result<ParamSpec, String> {
         ));
     }
     Ok(spec)
+}
+
+fn check_spec(name: &str, default: f64, fields: &SpecFields) -> Result<ParamSpec, String> {
+    let SpecFields {
+        min,
+        max,
+        warp,
+        units,
+    } = fields;
+    let known_warp = Warp::from_sclang(warp);
+    let (Number::Finite(low), Number::Finite(high)) = (min, max) else {
+        // Shows how to write the spec, keeping the parts that are fine.
+        let end = |number: &Number, name: &str| match number {
+            Number::Finite(number) => number.to_string(),
+            Number::Other(_) => name.to_owned(),
+        };
+        let warp = match known_warp {
+            Some(Warp::Named(warp)) => format!("\\{warp}"),
+            Some(Warp::Curve(curve)) => curve.to_string(),
+            None => "warp".to_owned(),
+        };
+        return Err(format!(
+            "the spec of control {name:?} goes from {min} to {max}, but both ends must be finite \
+             numbers; write it as [{}, {}, {warp}, 0, {default}, {units:?}]",
+            end(min, "min"),
+            end(max, "max"),
+        ));
+    };
+    let Some(warp) = known_warp else {
+        return Err(format!(
+            "the spec of control {name:?} has the warp {warp}; use a finite number for a curve, \
+             or one of \\{}",
+            WARPS.join(", \\")
+        ));
+    };
+    Ok(ParamSpec {
+        min: *low,
+        max: *high,
+        warp,
+        default,
+        units: units.clone(),
+    })
 }

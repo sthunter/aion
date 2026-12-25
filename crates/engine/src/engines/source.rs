@@ -1,4 +1,27 @@
 //! Finding the line of a problem in SuperCollider code.
+//!
+//! A line ends with `\n`, `\r\n` or `\r`, as in most editors. `sclang` counts
+//! `\r\n` as two line ends.
+
+/// `source` with every line end written as `\n`.
+fn with_plain_line_ends(source: &str) -> String {
+    source.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// The line that `sclang` means by its own line number `counted`.
+fn line_from_sclang(source: &str, counted: u32) -> u32 {
+    let is_end = |c: char| c == '\r' || c == '\n';
+    let start = source
+        .match_indices(is_end)
+        .nth((counted as usize).saturating_sub(2))
+        .filter(|_| counted > 1)
+        .map_or(0, |(index, _)| index + 1);
+    let before = &source[..start];
+    // Between `\r` and `\n` is still the line that they end.
+    let split = before.ends_with('\r') && source[start..].starts_with('\n');
+    let ends = with_plain_line_ends(before).matches('\n').count() - usize::from(split);
+    ends as u32 + 1
+}
 
 /// The message and line that `sclang` posted about a file that does not parse:
 ///
@@ -20,9 +43,10 @@ pub(super) fn syntax_error(posted: &str, source: &str) -> (String, Option<u32>) 
         let first = lines.iter().find_map(|line| line.strip_prefix("ERROR: "));
         return (first.unwrap_or("the file does not parse").to_owned(), None);
     };
+    let line = line_from_sclang(source, line);
     // The one message that leaves out what it is about.
     let class = (message == "Class not defined.")
-        .then(|| word_ending_at(source, line, column))
+        .then(|| word_ending_at(&with_plain_line_ends(source), line, column))
         .flatten();
     let message = match class {
         Some(class) => format!("Class {class} not defined."),
@@ -32,12 +56,12 @@ pub(super) fn syntax_error(posted: &str, source: &str) -> (String, Option<u32>) 
 }
 
 /// The word in `line` that ends before the 0-based byte `column`.
-fn word_ending_at(source: &str, line: u32, column: usize) -> Option<&str> {
+fn word_ending_at(source: &str, line: u32, column: usize) -> Option<String> {
     let before = source.lines().nth(line as usize - 1)?.get(..column)?;
     let start = before
         .rfind(|c: char| !is_word(c))
         .map_or(0, |index| index + 1);
-    Some(&before[start..]).filter(|word| !word.is_empty())
+    Some(before[start..].to_owned()).filter(|word| !word.is_empty())
 }
 
 fn is_word(c: char) -> bool {
@@ -47,7 +71,7 @@ fn is_word(c: char) -> bool {
 /// The line of `word` if the code holds it exactly once, leaving out comments,
 /// strings and symbols.
 pub(super) fn only_line_of(source: &str, word: &str) -> Option<u32> {
-    let code = code_only(source);
+    let code = code_only(&with_plain_line_ends(source));
     let mut found = None;
     for (index, line) in code.lines().enumerate() {
         for _ in line.split(|c| !is_word(c)).filter(|w| *w == word) {
@@ -59,7 +83,7 @@ pub(super) fn only_line_of(source: &str, word: &str) -> Option<u32> {
     found
 }
 
-/// `source` with comments, strings, symbols and character literals blanked out.
+/// `source`, which has plain line ends, with comments, strings, symbols and character literals blanked out.
 fn code_only(source: &str) -> String {
     let mut code = String::with_capacity(source.len());
     let mut characters = source.chars().peekable();
@@ -123,6 +147,20 @@ mod tests {
         assert_eq!(only_line_of(source, "SynthDef"), Some(6));
         assert_eq!(only_line_of("a\na", "a"), None);
         assert_eq!(only_line_of("a", "b"), None);
+    }
+
+    #[test]
+    fn lines_do_not_depend_on_how_they_end() {
+        // Each end that `sclang` counts, with the line it closes.
+        let mixed = "1\r\n2\n3\r4\r\n\r\n6";
+        let lines = [1, 1, 2, 3, 4, 4, 5, 5, 6];
+        for (index, line) in lines.into_iter().enumerate() {
+            let counted = index as u32 + 1;
+            assert_eq!(line_from_sclang(mixed, counted), line, "{counted}");
+        }
+        for source in ["\n// a\na", "\r\n// a\r\na", "\r// a\ra"] {
+            assert_eq!(only_line_of(source, "a"), Some(3), "{source:?}");
+        }
     }
 
     #[test]
