@@ -6,10 +6,14 @@
 //! come from the start of the pattern, never from the previous hit, so nothing
 //! adds up over time.
 //!
+//! MIDI tracks go the same way, to a thread that keeps their time, see
+//! [`crate::midi`].
+//!
 //! Meanwhile, another thread loads what is saved, see [`crate::reload`]. A new
 //! pattern starts on a bar line, and is counted from there.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,14 +31,16 @@ use crate::js::NamedSound;
 use crate::live::bus::CEILING;
 use crate::live::{Event, Live, Loudest, Preview};
 use crate::master::decibels;
+use crate::midi::{Output, PULSES_PER_BAR, Port};
 use crate::osc::{NOW, after, between, now};
-use crate::pattern::{Difference, Params, Pattern, Structure};
-use crate::reload::{self, Program, Reloader, Source, Update, Version, Watched};
+use crate::pattern::{self, Difference, Params, Pattern, Structure};
+use crate::reload::{self, Given, Program, Reloader, Source, Update, Version, Watched};
 use crate::report::Error;
 use crate::sclang::Limits;
 use crate::supercollider::{self, Installation, SearchEnv};
 
-/// How long before its time each voice is sent.
+/// How long before its time each voice is sent. It is longer by as much as MIDI
+/// is sent earlier than the audio.
 pub const LOOKAHEAD: Duration = Duration::from_millis(100);
 
 /// When a sound of a batch makes way for the next one, if it has not ended.
@@ -91,6 +97,8 @@ pub struct Start {
     pub preview: Preview,
     /// The default output if `None`.
     pub device: Option<String>,
+    /// The MIDI port, if the pattern has MIDI tracks.
+    pub midi: Option<String>,
     /// Whether the output is muted, see [`crate::live::SILENT_VAR`].
     pub silent: bool,
     /// What loops, unless sounds are played.
@@ -111,7 +119,8 @@ pub struct Reload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Change {
-    /// Only parameters of sounds changed. They apply at once.
+    /// Only parameters of sounds, or the notes of MIDI voices, changed. They
+    /// apply at once.
     Parameter,
     /// The pattern changed in another way. The new one starts at the next bar,
     /// which is bar 1 of cycle 1. With sounds, they changed in another way.
@@ -157,6 +166,8 @@ pub struct Request<'a> {
     pub preview: Preview,
     /// Overrides `audio_device`.
     pub device: Option<&'a str>,
+    /// Overrides `midi_device`.
+    pub midi: Option<&'a str>,
 }
 
 /// Everything that is needed to play, checked and compiled.
@@ -177,16 +188,21 @@ pub fn prepare(
     env: &SearchEnv,
     request: &Request,
 ) -> Result<(Playback, Vec<Diagnostic>), Error> {
-    let source = Source {
-        root: root.to_owned(),
-        file: request.file.to_owned(),
-        sound: request.sound.map(str::to_owned),
-    };
     let watched = Watched::look(root);
     let mut config = Config::load(root)?;
     if let Some(device) = request.device {
         config.audio_device = Some(device.to_owned());
     }
+    if let Some(device) = request.midi {
+        config.midi_device = Some(device.to_owned());
+    }
+    let source = Source {
+        root: root.to_owned(),
+        file: request.file.to_owned(),
+        sound: request.sound.map(str::to_owned),
+        midi_device: config.midi_device.clone(),
+        midi: OnceCell::new(),
+    };
     let (result, scripts) = source.evaluate(&AtomicBool::new(false));
     let (evaluation, program) = result?;
     let (installation, warnings) = supercollider::locate(&config, env)?;
@@ -200,7 +216,10 @@ pub fn prepare(
         Reloader::new(
             source,
             config.clone(),
-            request.device.is_some(),
+            Given {
+                audio_device: request.device.is_some(),
+                midi_device: request.midi.is_some(),
+            },
             compiler,
             build,
             (evaluation, &version),
@@ -288,11 +307,19 @@ impl Playback {
             limits: Vec::new(),
             warned: HashSet::new(),
             clipping: Clipping::default(),
+            lookahead: self.lookahead(),
+            midi: None,
+            midi_offset_ms: self.config.midi_offset_ms,
         };
+        if let Some(port) = &self.version.midi {
+            // Before anything can be heard.
+            player.midi = Some(player.open_midi(port).map_err(Halt::Failed)?);
+        }
         player.tell(Line::Start(Start {
             file: self.file.clone(),
             preview: self.preview,
             device: self.config.audio_device.clone(),
+            midi: self.version.midi.as_ref().map(|port| port.name.clone()),
             silent: player.live.is_silent(),
             pattern,
             sounds,
@@ -315,6 +342,18 @@ impl Playback {
             player.finish();
             result
         })
+    }
+
+    /// How long before its time everything is sent. It stays the same while
+    /// playing, as a save can add the first MIDI track.
+    fn lookahead(&self) -> Duration {
+        let is_early = self.config.midi_offset_ms < 0.0 && self.config.midi_device.is_some();
+        match self.version.program {
+            Program::Loop(_) if is_early => {
+                LOOKAHEAD + seconds(-self.config.midi_offset_ms / 1000.0)
+            }
+            _ => LOOKAHEAD,
+        }
     }
 }
 
@@ -347,6 +386,77 @@ struct Player<'a> {
     /// The engines that were reported for voices that do not end.
     warned: HashSet<Arc<str>>,
     clipping: Clipping,
+    /// How long before its time everything is sent.
+    lookahead: Duration,
+    /// Open once a pattern has had MIDI tracks.
+    midi: Option<Output>,
+    midi_offset_ms: f64,
+}
+
+/// Where the player is in a pattern. All of these count over all cycles.
+#[derive(Default)]
+struct Position {
+    /// What to send next: a hit of a sound, a MIDI note, a clock pulse, and a
+    /// bar line.
+    hit: u64,
+    note: u64,
+    pulse: u64,
+    bar: u64,
+}
+
+/// What to send next.
+enum Item<'a> {
+    /// The pattern can only be replaced here, as nothing after the line was
+    /// sent.
+    Line,
+    Pulse,
+    Note(&'a pattern::Note),
+    Hit(&'a pattern::Event),
+}
+
+impl Position {
+    /// The next item, and its time in seconds from the start of the pattern.
+    /// All that is in a bar comes after its line and before the next one.
+    fn next<'a>(&self, pattern: &'a Pattern) -> (f64, Item<'a>) {
+        let Pattern {
+            structure,
+            events,
+            notes,
+        } = pattern;
+        let bars = u64::from(structure.bars);
+        let cycle_seconds = structure.cycle_seconds();
+        let bar_seconds = cycle_seconds / f64::from(structure.bars);
+        // Finds the bar with whole numbers, as the times are rounded.
+        let cycle_of = |index: u64, count: usize| {
+            let count = count as u64;
+            (count > 0).then(|| (index / count, (index % count) as usize))
+        };
+        let mut next: Option<(f64, Item)> = None;
+        let mut offer = |bar: u64, time: f64, item: Item<'a>| {
+            // Of those at the same time, the first one offered.
+            if bar < self.bar && next.as_ref().is_none_or(|(first, _)| time < *first) {
+                next = Some((time, item));
+            }
+        };
+        if structure.has_midi() {
+            let pulses = u64::from(PULSES_PER_BAR);
+            let time = self.pulse as f64 * (bar_seconds / f64::from(PULSES_PER_BAR));
+            offer(self.pulse / pulses, time, Item::Pulse);
+        }
+        if let Some((cycle, index)) = cycle_of(self.note, notes.len()) {
+            let note = &notes[index];
+            let bar = cycle * bars + u64::from(note.bar());
+            let time = cycle as f64 * cycle_seconds + note.time;
+            offer(bar, time, Item::Note(note));
+        }
+        if let Some((cycle, index)) = cycle_of(self.hit, events.len()) {
+            let event = &events[index];
+            let bar = cycle * bars + u64::from(event.bar());
+            let time = cycle as f64 * cycle_seconds + event.time;
+            offer(bar, time, Item::Hit(event));
+        }
+        next.unwrap_or((self.bar as f64 * bar_seconds, Item::Line))
+    }
 }
 
 /// A voice that was sent to `scsynth`.
@@ -359,6 +469,9 @@ struct Voice {
     /// The parameters that its step sets.
     overrides: Arc<Params>,
 }
+
+/// The number of a bar or sound that `scsynth` was told about.
+struct Announced(i32);
 
 /// Which bar or sound the clipping belongs to. `scsynth` works ahead, so it
 /// notices some of it before that bar or sound is heard and printed. All of the
@@ -382,77 +495,85 @@ impl Player<'_> {
         let mut next: Option<Pattern> = None;
         // Each track's last voice.
         let mut last = vec![None; pattern.structure.tracks.len()];
-        let mut start = after(now(), LOOKAHEAD);
-        // What to send next: a hit, counted over all cycles, and a bar line.
-        let mut hit = 0u64;
-        let mut bar = 0u64;
-        // The bar line that was sent last, until it is printed.
-        let mut upcoming: Option<(u64, Line)> = None;
+        let mut start = after(now(), self.lookahead);
+        let mut position = Position::default();
+        // The bar lines that were sent, until they are printed.
+        let mut upcoming: VecDeque<(u64, Announced, Line)> = VecDeque::new();
         loop {
             if let Some(update) = self.update.take() {
                 self.apply(update, &mut pattern, &mut next);
             }
 
-            let Pattern { structure, events } = &pattern;
-            let bars = u64::from(structure.bars);
-            let cycle_seconds = structure.cycle_seconds();
-            let line_seconds = bar as f64 * (cycle_seconds / f64::from(structure.bars));
-            let count = events.len() as u64;
-            let event = (count > 0).then(|| &events[(hit % count) as usize]);
-            // A hit on a bar line comes after the line. This compares whole
-            // numbers, as the times are rounded.
-            let event = event.filter(|event| hit / count * bars + u64::from(event.bar()) < bar);
-            let next_seconds = match event {
-                Some(event) => (hit / count) as f64 * cycle_seconds + event.time,
-                None => line_seconds,
-            };
+            let (next_seconds, item) = position.next(&pattern);
 
             // Being a little late is made up for. But after the computer slept
             // or this process was suspended, it would play all that was missed
             // at once.
             let late = between(after(start, seconds(next_seconds)), now());
             if late > LOOKAHEAD {
-                start = after(start, late + LOOKAHEAD);
+                start = after(start, late + self.lookahead);
                 self.warn(Diagnostic::warning(format!(
                     "playback was held up for {:.1} seconds; it goes on from where it was",
                     late.as_secs_f64()
                 )));
             }
 
-            if let Some((_, line)) = upcoming.take_if(|(at, _)| between(now(), *at).is_zero()) {
-                self.begin(line);
+            while let Some((_, number, line)) =
+                upcoming.pop_front_if(|(at, ..)| between(now(), *at).is_zero())
+            {
+                self.begin(number, line);
             }
             let time = after(start, seconds(next_seconds));
-            let mut wait = between(after(now(), LOOKAHEAD), time);
+            let mut wait = between(after(now(), self.lookahead), time);
             if !wait.is_zero() {
-                if let Some((at, _)) = &upcoming {
+                if let Some((at, ..)) = upcoming.front() {
                     wait = wait.min(between(now(), *at));
                 }
                 self.listen(after(now(), wait), None)?;
                 continue;
             }
 
-            let Some(event) = event else {
-                // Nothing on or after this line was sent, so this is where
-                // another pattern can start.
-                if let Some(next) = next.take() {
-                    self.leave_tracks(&mut last, &next, preview, time);
-                    pattern = next;
-                    start = time;
-                    hit = 0;
-                    bar = 0;
+            let event = match item {
+                Item::Hit(event) => event,
+                Item::Pulse => {
+                    if let Some(midi) = &self.midi {
+                        midi.pulse(time);
+                    }
+                    position.pulse += 1;
+                    continue;
                 }
-                // A bar takes longer than the time that it is sent ahead, so
-                // the last one was printed.
-                self.announce(time);
-                let bars = u64::from(pattern.structure.bars);
-                let line = Line::Bar {
-                    cycle: bar / bars + 1,
-                    bar: (bar % bars) as u32 + 1,
-                };
-                upcoming = Some((time, line));
-                bar += 1;
-                continue;
+                Item::Note(note) => {
+                    if let Some(midi) = &self.midi {
+                        let length = seconds(pattern.structure.step_seconds());
+                        midi.note(time, length, note.channel, note.note, note.velocity);
+                    }
+                    position.note += 1;
+                    continue;
+                }
+                Item::Line => {
+                    if let Some(next) = next.take() {
+                        self.leave_tracks(&mut last, &next, preview, time);
+                        pattern = next;
+                        start = time;
+                        position = Position::default();
+                    }
+                    if let Some(midi) = &mut self.midi {
+                        match (midi.is_running(), pattern.structure.has_midi()) {
+                            (false, true) => midi.start(time),
+                            (true, false) => midi.stop(time),
+                            _ => {}
+                        }
+                    }
+                    let number = self.announce(time);
+                    let bars = u64::from(pattern.structure.bars);
+                    let line = Line::Bar {
+                        cycle: position.bar / bars + 1,
+                        bar: (position.bar % bars) as u32 + 1,
+                    };
+                    upcoming.push_back((time, number, line));
+                    position.bar += 1;
+                    continue;
+                }
             };
             let last = &mut last[event.track];
             if let Some(voice) = last.take()
@@ -461,7 +582,8 @@ impl Player<'_> {
             {
                 self.cut(time, voice);
             }
-            let seed = event.synth_seed(hit / count + 1);
+            let cycle = position.hit / pattern.events.len() as u64 + 1;
+            let seed = event.synth_seed(cycle);
             let voice = Voice {
                 engine: event.engine.clone(),
                 start: time,
@@ -478,7 +600,7 @@ impl Player<'_> {
                 self.limits
                     .push((after(time, limit), voice, event.duration.is_some()));
             }
-            hit += 1;
+            position.hit += 1;
             // Notices a request to stop even if there is always a hit to send.
             self.listen(now(), None)?;
         }
@@ -495,6 +617,15 @@ impl Player<'_> {
         let Program::Loop(new) = version.program else {
             return;
         };
+        if let Some(port) = &version.midi
+            && self.midi.is_none()
+        {
+            match self.open_midi(port) {
+                Ok(midi) => self.midi = Some(midi),
+                // The next save tries again.
+                Err(error) => self.warn(Diagnostic::warning(error.message)),
+            }
+        }
         let mut is_told = !changed_engines.is_empty();
         if is_told {
             self.tell_reload(Change::Engine, changed_engines, None);
@@ -534,7 +665,11 @@ impl Player<'_> {
     /// patterns only differ in parameters.
     fn set_params(&self, old: &Structure, new: &Structure, engines: &BTreeMap<String, Engine>) {
         for (index, (old, new)) in old.tracks.iter().zip(&new.tracks).enumerate() {
-            let (engine, old, new) = (&new.sound.engine, &old.sound.params, &new.sound.params);
+            // Notes that sound over MIDI stay as they are.
+            let (Some(old), Some(new)) = (old.sound(), new.sound()) else {
+                continue;
+            };
+            let (engine, old, new) = (&new.engine, &old.params, &new.params);
             let mut changes = Params::clone(new);
             changes.retain(|name, value| old.get(name) != Some(value));
             // One that is not set any more goes back to the engine's default.
@@ -654,9 +789,9 @@ impl Player<'_> {
                 self.listen_or_update(after(now(), LOOKAHEAD), None)?;
                 time = after(now(), LOOKAHEAD);
             };
-            self.announce(time);
+            let number = self.announce(time);
             self.listen_or_update(time, None)?;
-            self.begin(Line::Sound(check::inspect_sound(name, sound)));
+            self.begin(number, Line::Sound(check::inspect_sound(name, sound)));
 
             let limit = if is_batch {
                 BATCH_LIMIT
@@ -693,15 +828,16 @@ impl Player<'_> {
     }
 
     /// Tells `scsynth` when the next bar or sound starts.
-    fn announce(&mut self, time: u64) {
+    fn announce(&mut self, time: u64) -> Announced {
         self.clipping.sent += 1;
         self.live.mark_at(time, self.clipping.sent);
+        Announced(self.clipping.sent)
     }
 
-    /// Prints the bar or sound that was announced last, as it starts.
-    fn begin(&mut self, line: Line) {
+    /// Prints a bar or sound that was announced, as it starts.
+    fn begin(&mut self, Announced(number): Announced, line: Line) {
         self.tell(line);
-        self.clipping.printed = self.clipping.sent;
+        self.clipping.printed = number;
         if let Some(clip) = self.clipping.held.take() {
             self.tell(clip);
         }
@@ -779,7 +915,7 @@ impl Player<'_> {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(Halt::Interrupted);
             }
-            let ahead = after(now(), LOOKAHEAD);
+            let ahead = after(now(), self.lookahead);
             let live = &self.live;
             self.releases.retain(|(time, voice)| {
                 let is_due = between(ahead, *time).is_zero();
@@ -873,8 +1009,20 @@ impl Player<'_> {
         }
     }
 
-    /// Stops the sound and `scsynth`, and reports if that went wrong.
-    fn finish(self) {
+    fn open_midi(&self, port: &Port) -> Result<Output, Error> {
+        let lines = self.lines.clone();
+        Output::open(port, self.midi_offset_ms, move |problem| {
+            let _ = lines.send(Line::Warning(Diagnostic::warning(problem)));
+        })
+    }
+
+    /// Stops the sound, `scsynth` and the MIDI device, and reports if that went
+    /// wrong.
+    fn finish(mut self) {
+        // First, as `scsynth` can take a while. The sound ends now too.
+        if let Some(midi) = self.midi.as_mut().filter(|midi| midi.is_running()) {
+            midi.stop(now());
+        }
         drop(self.live);
         for event in self.events {
             if let Event::Problem(problem) = event {

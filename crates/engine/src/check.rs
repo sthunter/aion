@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::engines::{Build, Compiler, DIRECTORY, RESERVED, Specs, Status};
 use crate::js::{self, Evaluation, NamedSound};
-use crate::pattern::{Origin, Params, Sound, Structure};
+use crate::pattern::{Instrument, Origin, Params, Sound, Structure};
 use crate::report::Error;
 use crate::sclang::Limits;
 use crate::supercollider::{self, SearchEnv};
@@ -85,9 +85,32 @@ pub struct InspectedPattern {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InspectedTrack {
     #[serde(flatten)]
-    pub sound: SoundSettings,
+    pub instrument: InspectedInstrument,
     /// As written: `null` is a rest, and a hit holds what it overrides.
     pub steps: Vec<Option<Params>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum InspectedInstrument {
+    Sound(SoundSettings),
+    Midi { midi: MidiSettings },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MidiSettings {
+    pub channel: u8,
+    pub note: u8,
+}
+
+impl InspectedTrack {
+    /// `None` for a MIDI track.
+    pub fn sound(&self) -> Option<&SoundSettings> {
+        match &self.instrument {
+            InspectedInstrument::Sound(sound) => Some(sound),
+            InspectedInstrument::Midi { .. } => None,
+        }
+    }
 }
 
 /// Checks the whole library. On success, the diagnostics are warnings.
@@ -298,13 +321,15 @@ impl<'a> Problems<'a> {
     fn check_pattern(&mut self, file: &str, evaluation: &'a Evaluation) {
         let tracks = evaluation.pattern.iter().flat_map(|p| &p.structure.tracks);
         for (index, track) in tracks.enumerate() {
+            // The evaluation checked all there is to a MIDI track.
+            let Some(sound) = track.sound() else { continue };
             let label = format!("track {}", index + 1);
-            self.check_sound(file, evaluation, &label, &track.sound);
+            self.check_sound(file, evaluation, &label, sound);
             for (step, params) in track.steps.iter().enumerate() {
                 let Some(params) = params else { continue };
                 let label = format!("{label}, step {}", step + 1);
                 let origin = track.origin.as_ref();
-                let engine = &track.sound.engine;
+                let engine = &sound.engine;
                 let source = (file, evaluation);
                 self.check_params(source, &label, engine, params, origin, "play");
             }
@@ -452,7 +477,15 @@ pub(crate) fn inspect_pattern(structure: &Structure) -> InspectedPattern {
             .tracks
             .iter()
             .map(|track| InspectedTrack {
-                sound: settings(&track.sound),
+                instrument: match &track.instrument {
+                    Instrument::Sound(sound) => InspectedInstrument::Sound(settings(sound)),
+                    Instrument::Midi(midi) => InspectedInstrument::Midi {
+                        midi: MidiSettings {
+                            channel: midi.channel,
+                            note: midi.note,
+                        },
+                    },
+                },
                 steps: track
                     .steps
                     .iter()

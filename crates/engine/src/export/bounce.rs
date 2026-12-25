@@ -19,7 +19,7 @@ use crate::diagnostic::Diagnostic;
 use crate::engines::{self, Build, Compiler};
 use crate::js::{self, Evaluation};
 use crate::master::{self, Channels, Edges, FADE_OUT_FRAMES};
-use crate::pattern::{Event, Pattern};
+use crate::pattern::{Event, Instrument, Pattern};
 use crate::render::{self, CHANNELS, CUT_ROOM, Hit, RATE, Voice};
 use crate::report::Error;
 use crate::sclang::Limits;
@@ -151,6 +151,15 @@ pub fn export_pattern(
     }
 
     let mut warnings = Vec::new();
+    for (index, track) in pattern.structure.tracks.iter().enumerate() {
+        if let Instrument::Midi(midi) = &track.instrument {
+            warnings.push(format!(
+                "track {} is a MIDI track (channel {}), so it is not in the export",
+                index + 1,
+                midi.channel
+            ));
+        }
+    }
     let rendered_peak = master::peak(&mix);
     if bounce.profile == Profile::Digitakt1 {
         mix = fold_down(&mix, &mut warnings);
@@ -231,7 +240,9 @@ fn check_engines(
     build: &Build,
 ) -> Result<(), Error> {
     let tracks = pattern.structure.tracks.iter();
-    let used: Vec<_> = tracks.map(|track| track.sound.engine.clone()).collect();
+    let used: Vec<_> = tracks
+        .filter_map(|track| Some(track.sound()?.engine.clone()))
+        .collect();
     let mut problems = check::broken_engines(build, &used);
     problems.extend(check::check_pattern(file, evaluation, build));
     if problems.is_empty() {
@@ -404,8 +415,8 @@ fn failure(
 ) -> Error {
     let (track, step) = (hit.event.track + 1, hit.event.step + 1);
     let diagnostic = Diagnostic::error(format!("track {track}, step {step}: {message}"));
-    let origin = &pattern.structure.tracks[hit.event.track].sound.origin;
-    let diagnostic = match origin {
+    let sound = pattern.structure.tracks[hit.event.track].sound();
+    let diagnostic = match sound.and_then(|sound| sound.origin.as_ref()) {
         Some(origin) => diagnostic
             .in_file(&*origin.file)
             .at_line(evaluation.line(origin, "sound")),

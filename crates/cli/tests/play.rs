@@ -9,9 +9,11 @@ use std::io::{BufRead, BufReader, Lines, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use aion_engine::supercollider::{SearchEnv, resolve};
+use coremidi::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -482,4 +484,84 @@ fn errors_are_lines_too() {
     assert!(message.contains("\"No Such Device\""), "{message}");
     assert_eq!(lines[1], json!({"type": "stop", "reason": "failed"}));
     assert_clean(&library, 1);
+}
+
+/// The port belongs to another process than `aion`, as a device does.
+#[test]
+fn a_midi_port_that_appears_while_it_plays_can_be_used() {
+    let name = format!("aion-cli-test-{}", std::process::id());
+    let library = library(PATTERN);
+    let args = ["play", "main.js", "--json", "--midi", &name];
+    let mut aion = Playing::start(&library, &args);
+    assert_eq!(aion.next()["midi"], Value::Null);
+    aion.next_of("bar");
+    let with_midi = PATTERN.replace("[low.", "[midi(5).play('x...'), low.");
+    let save = |text: &str| fs::write(library.path().join("main.js"), text).unwrap();
+    save(&with_midi);
+    let error = aion.next_of("error");
+    assert_eq!(error["code"], "no_midi_port");
+    assert!(error["message"].as_str().unwrap().contains(&name));
+
+    let (sender, received) = mpsc::channel();
+    let client = Client::new(&name).unwrap();
+    let port = client.virtual_destination(&name, move |packets| {
+        for packet in packets.iter() {
+            let _ = sender.send(packet.data().to_vec());
+        }
+    });
+    let port = port.unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    save(&format!("{with_midi} "));
+    let reload = aion.next_of("reload");
+    assert_eq!(reload["change"], "structural");
+    let midi = json!({"channel": 5, "note": 60});
+    assert_eq!(reload["pattern"]["tracks"][0]["midi"], midi);
+    for _ in 0..3 {
+        aion.next_of("bar");
+    }
+    aion.signal("INT");
+    assert_eq!(aion.next_of("stop")["reason"], "interrupted");
+    assert_eq!(aion.wait().code(), Some(0));
+    assert_clean(&library, 1);
+
+    std::thread::sleep(Duration::from_millis(100));
+    drop(port);
+    let bytes: Vec<u8> = received.try_iter().flatten().collect();
+    assert_eq!(bytes.first(), Some(&0xfa));
+    assert_eq!(bytes.last(), Some(&0xfc));
+    let count = |status: u8| bytes.iter().filter(|byte| **byte == status).count();
+    assert!(count(0x94) > 0);
+    assert_eq!(count(0x94), count(0x84));
+}
+
+#[test]
+fn midi_shows_in_text_and_needs_a_port() {
+    let name = format!("aion-cli-text-{}", std::process::id());
+    let client = Client::new(&name).unwrap();
+    let _port = client.virtual_destination(&name, |_| {}).unwrap();
+    let library = library("export default pattern({ bpm: 480 }, [midi(5).play('x...')])");
+    let output = command(&library, &["play", "main.js"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(errors.contains("set midi_device in aion.json or use --midi <name>"));
+    assert!(errors.contains(&format!("{name:?}")), "{errors}");
+
+    let mut aion = Playing::start(&library, &["play", "main.js", "--midi", &name]);
+    let mut text = String::new();
+    for _ in 0..5 {
+        text += &(aion.line().unwrap() + "\n");
+    }
+    assert!(text.contains(&format!("  MIDI to {name}\n")), "{text}");
+    assert!(
+        text.contains("    track 1: x...  MIDI channel 5, note 60\n"),
+        "{text}"
+    );
+    aion.signal("INT");
+    assert_eq!(aion.wait().code(), Some(0));
+
+    let output = command(&library, &["inspect", "--json"]).output().unwrap();
+    let inspected: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let track = &inspected["result"]["files"][0]["pattern"]["tracks"][0];
+    let midi = json!({"midi": {"channel": 5, "note": 60}, "steps": [{}, null, null, null]});
+    assert_eq!(*track, midi);
 }

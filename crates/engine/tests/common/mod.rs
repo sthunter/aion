@@ -99,6 +99,7 @@ given="$(cat "$dir/given")"
 rm "$dir/given"
 [ "$given" = taken ] && echo "something is already using it" && exit 1
 shift 2
+echo $$ > "$dir/pid"
 exec "$real" -u "$given" "$@""#,
             dir = dir.path().display(),
             scsynth = real.scsynth.display(),
@@ -189,6 +190,7 @@ pub fn request(preview: Preview) -> Request<'static> {
         once: true,
         preview,
         device: None,
+        midi: None,
     }
 }
 

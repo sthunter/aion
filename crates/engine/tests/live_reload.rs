@@ -223,7 +223,7 @@ fn a_parameter_reaches_sounding_voices_and_later_hits_but_not_overrides() {
         assert_eq!(reload.change, Change::Parameter);
         assert_eq!(reload.engines, Vec::<String>::new());
         let tracks = &reload.pattern.as_ref().unwrap().tracks;
-        assert_eq!(tracks[0].sound.params["id"], f64::from(id));
+        assert_eq!(tracks[0].sound().unwrap().params["id"], f64::from(id));
     }
     println!("the slowest took {slowest:?}");
     // Without a value of its own, a parameter goes back to the engine's.
@@ -333,7 +333,10 @@ fn a_parameter_and_a_step_change_together_at_the_next_bar() {
     save(&library, "main.js", &text(2, "x.x. x... x... x..."));
     let reload = session.next_reload();
     assert_eq!(reload.change, Change::Structural);
-    assert_eq!(reload.pattern.unwrap().tracks[0].sound.params["id"], 2.0);
+    assert_eq!(
+        reload.pattern.unwrap().tracks[0].sound().unwrap().params["id"],
+        2.0
+    );
     // Counts from 1 again.
     let lines = session.wait_for_bar((1, 1));
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -784,7 +787,7 @@ fn rapid_saves_and_replaced_files_settle_on_the_last_version() {
             let reload = session.next_reload();
             assert_eq!(reload.change, Change::Parameter);
             let pattern = reload.pattern.unwrap();
-            if pattern.tracks[0].sound.params["id"] == f64::from(id) {
+            if pattern.tracks[0].sound().unwrap().params["id"] == f64::from(id) {
                 break;
             }
         }

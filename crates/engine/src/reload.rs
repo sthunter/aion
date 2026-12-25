@@ -8,6 +8,7 @@
 //! Engines take long to compile, up to 10 seconds if one hangs. That happens on
 //! a thread of its own, so that it holds up nothing else.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use crate::engines::{self, Build, Compiler, Engine};
 use crate::export;
 use crate::js::{self, Evaluation, NamedSound};
 use crate::live::Loader;
+use crate::midi::{self, Port};
 use crate::pattern::Pattern;
 use crate::play::Line;
 use crate::report::Error;
@@ -51,7 +53,9 @@ impl Program {
         match self {
             Program::Loop(pattern) => {
                 let tracks = pattern.structure.tracks.iter();
-                tracks.map(|track| track.sound.engine.clone()).collect()
+                tracks
+                    .filter_map(|track| Some(track.sound()?.engine.clone()))
+                    .collect()
             }
             Program::Sounds(sounds, _) => {
                 let sounds = sounds.iter();
@@ -67,6 +71,8 @@ pub(crate) struct Version {
     pub program: Program,
     /// What it uses, by name. Each has its specs and SynthDef.
     pub engines: BTreeMap<String, Engine>,
+    /// Where its MIDI tracks go. `None` if it has none.
+    pub midi: Option<Port>,
 }
 
 /// A version that was loaded after a save. It can be the same as the last one.
@@ -79,6 +85,14 @@ pub(crate) struct Update {
     pub recovered: bool,
 }
 
+/// The settings that were given on the command line, so that `aion.json` does
+/// not matter to them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Given {
+    pub audio_device: bool,
+    pub midi_device: bool,
+}
+
 /// Which file to play, and what of it.
 #[derive(Debug, Clone)]
 pub(crate) struct Source {
@@ -87,6 +101,10 @@ pub(crate) struct Source {
     pub file: PathBuf,
     /// A sound or batch, instead of the pattern.
     pub sound: Option<String>,
+    pub midi_device: Option<String>,
+    /// That port, once something needed it. It is not looked for again, so that
+    /// a device that is unplugged does not hold up saves.
+    pub midi: OnceCell<Port>,
 }
 
 impl Source {
@@ -156,12 +174,25 @@ impl Source {
             error.diagnostics = problems;
             return Err(error);
         }
+        let midi = match &program {
+            Program::Loop(pattern) if pattern.structure.has_midi() => Some(self.port()?),
+            _ => None,
+        };
         let engines = build.engines.iter();
         let engines = engines.filter(|engine| used.iter().any(|name| **name == *engine.name));
         Ok(Version {
             engines: engines.map(|e| (e.name.clone(), e.clone())).collect(),
             program,
+            midi,
         })
+    }
+
+    fn port(&self) -> Result<Port, Error> {
+        if let Some(port) = self.midi.get() {
+            return Ok(port.clone());
+        }
+        let port = midi::find(self.midi_device.as_deref())?;
+        Ok(self.midi.get_or_init(|| port).clone())
     }
 }
 
@@ -308,7 +339,7 @@ impl Reloader {
     pub fn new(
         source: Source,
         config: Config,
-        device_given: bool,
+        given: Given,
         compiler: Compiler,
         build: Build,
         (evaluation, version): (Evaluation, &Version),
@@ -323,7 +354,7 @@ impl Reloader {
         let watcher = Watcher {
             source,
             config,
-            device_given,
+            given,
             settled: seen.scripts.clone(),
             seen,
             script: Ok(good.clone()),
@@ -389,9 +420,9 @@ struct News {
 /// Knows what the files said last, and what of that plays.
 struct Watcher {
     source: Source,
-    /// What plays, and whether its audio device was given on the command line.
+    /// What plays, and what of it was given on the command line.
     config: Config,
-    device_given: bool,
+    given: Given,
     /// The files as they were when they were last read.
     seen: Watched,
     /// The scripts as they were when they had settled, before they were read.
@@ -534,8 +565,13 @@ impl Watcher {
             ("sc_path", old.sc_path != new.sc_path),
             (
                 "audio_device",
-                !self.device_given && old.audio_device != new.audio_device,
+                !self.given.audio_device && old.audio_device != new.audio_device,
             ),
+            (
+                "midi_device",
+                !self.given.midi_device && old.midi_device != new.midi_device,
+            ),
+            ("midi_offset_ms", old.midi_offset_ms != new.midi_offset_ms),
         ]
         .into_iter()
         .filter_map(|(name, has_changed)| has_changed.then_some(name))

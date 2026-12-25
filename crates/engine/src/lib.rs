@@ -11,6 +11,7 @@ pub mod init;
 pub mod js;
 pub mod live;
 pub mod master;
+pub mod midi;
 pub mod osc;
 pub mod pattern;
 pub mod play;

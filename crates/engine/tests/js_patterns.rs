@@ -161,6 +161,38 @@ export default pattern({ bpm: 120, bars: 2, swing: 80 }, [s.play("xx."), s.play(
 }
 
 #[test]
+fn midi_tracks_give_notes_and_leave_the_sounds_alone() {
+    let text = |midi: &str| {
+        format!(
+            "const k = sound('kick', {{}}, {{ seed: 3 }})
+            export default pattern({{ bpm: 60, swing: 60 }}, [{midi} k.play('x.x.')])"
+        )
+    };
+    let pattern = eval_pattern(&text(
+        "midi(10).play([{ note: 36 }, { velocity: 1 }, null, null]),
+        midi(2, { note: 0 }).play('x...............'),",
+    ));
+    let notes: Vec<_> = pattern.notes[..4]
+        .iter()
+        .map(|n| (n.time, n.track, n.step, n.channel, n.note, n.velocity))
+        .collect();
+    let expected = [
+        (0.0, 0, 0, 10, 36, 100),
+        (0.0, 1, 0, 2, 0, 100),
+        (0.3, 0, 1, 10, 60, 1),
+        (1.0, 0, 4, 10, 36, 100),
+    ];
+    assert_eq!(notes, expected);
+    assert_eq!(pattern.notes.len(), 9);
+    assert!(pattern.structure.has_midi());
+    // The sounds are the same as without.
+    let alone = eval_pattern(&text(""));
+    assert!(!alone.structure.has_midi());
+    assert_eq!(times(&pattern), times(&alone));
+    assert!(pattern.events.iter().all(|event| event.track == 2));
+}
+
+#[test]
 fn overrides_stay_apart_from_base_params_and_win_when_merged() {
     let pattern = eval_pattern(
         r#"const bass = sound("bass", { cutoff: 400, decay: 0.3 }, { duration: 0.5 })
@@ -558,6 +590,33 @@ fn wrong_arguments_report_their_line() {
             "b must be a finite number",
         ),
         ("sound('a').play([sound('b')])", "got a sound"),
+        ("midi()", "channel must be a whole number from 1 to 16"),
+        ("midi(0)", "channel must be a whole number from 1 to 16"),
+        ("midi(17)", "channel must be a whole number from 1 to 16"),
+        ("midi(1.5)", "channel must be a whole number from 1 to 16"),
+        ("midi('1')", "channel must be a whole number from 1 to 16"),
+        ("midi(1, 60)", "options must be an object"),
+        ("midi(1, { velocity: 1 })", "unknown option velocity"),
+        (
+            "midi(1, { note: 128 })",
+            "note must be a whole number from 0 to 127",
+        ),
+        ("midi(1).play()", "steps must be a string or an array"),
+        ("midi(1).play('y')", "unknown step character"),
+        ("midi(1).play([1])", "step 1 must be null"),
+        (
+            "midi(1).play([null, { note: -1 }])",
+            "step 2: note must be a whole number from 0 to 127",
+        ),
+        (
+            "midi(1).play([{ velocity: 0 }])",
+            "step 1: velocity must be a whole number from 1 to 127",
+        ),
+        ("midi(1).play([{ decay: 1 }])", "unknown option decay"),
+        (
+            "pattern({ bpm: 99 }, [midi(1)])",
+            "track 1 must be the result of .play(steps)",
+        ),
         ("rng()", "seed must be a whole number"),
         ("pattern()", "options must be an object"),
         ("pattern({}, [])", "bpm must be a number"),

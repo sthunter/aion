@@ -1,4 +1,4 @@
-// The globals that library files use: sound, pattern and rng. The value of this
+// The globals that library files use: sound, midi, pattern and rng. The value of this
 // script is the function that reads a file's exports back out for Rust.
 (() => {
   "use strict";
@@ -75,6 +75,15 @@
     return value;
   };
 
+  const readWhole = (value, where, min, max) => {
+    if (!Number.isInteger(value) || value < min || value > max) {
+      throw new TypeError(
+        `${where} must be a whole number from ${min} to ${max}, got ${show(value)}`,
+      );
+    }
+    return value;
+  };
+
   const readSeed = (value, where) => {
     if (!Number.isSafeInteger(value)) {
       throw new TypeError(`${where} must be a whole number, got ${show(value)}`);
@@ -97,19 +106,28 @@
     return steps;
   };
 
-  const readStepArray = (array) => {
+  const readStepArray = (array, readStep) => {
     const steps = [];
     for (let i = 0; i < array.length; i++) {
       const step = array[i];
       if (step !== null && !isPlainObject(step)) {
         throw new TypeError(
-          `play(): step ${i + 1} must be null for a rest or an object of params for a hit, ` +
+          `play(): step ${i + 1} must be null for a rest or an object for a hit, ` +
             `got ${show(step)}`,
         );
       }
-      steps.push(step === null ? null : readParams(step, `play(): step ${i + 1}`));
+      steps.push(step === null ? null : readStep(step, `play(): step ${i + 1}`));
     }
     return steps;
+  };
+
+  // What a step of a MIDI track can set.
+  const readMidiStep = (step, where) => {
+    const { note, velocity } = readOptions(step, where, ["note", "velocity"]);
+    if (note !== undefined) readWhole(note, `${where}: note`, 0, 127);
+    // In MIDI, a velocity of 0 ends a note.
+    if (velocity !== undefined) readWhole(velocity, `${where}: velocity`, 1, 127);
+    return Object.entries({ note, velocity }).filter(([, value]) => value !== undefined);
   };
 
   // Rust finds the line of the call in this.
@@ -117,6 +135,18 @@
   const callStack = () => {
     const { stack } = new Error();
     return typeof stack === "string" ? stack : "";
+  };
+
+  // Makes the play method of what a track can play.
+  const player = (instrument, readStep) => (written) => {
+    let steps;
+    if (typeof written === "string") steps = readStepString(written);
+    else if (Array.isArray(written)) steps = readStepArray(written, readStep);
+    else {
+      throw new TypeError(`play(): steps must be a string or an array, got ${show(written)}`);
+    }
+    if (steps.length === 0) throw new RangeError("play(): there are no steps");
+    return make("track", { ...instrument, steps, stack: callStack() });
   };
 
   // Lets Rust copy a sound once, however often it is used.
@@ -151,17 +181,15 @@
       vary,
       stack: callStack(),
     };
-    const play = (written) => {
-      let steps;
-      if (typeof written === "string") steps = readStepString(written);
-      else if (Array.isArray(written)) steps = readStepArray(written);
-      else {
-        throw new TypeError(`play(): steps must be a string or an array, got ${show(written)}`);
-      }
-      if (steps.length === 0) throw new RangeError("play(): there are no steps");
-      return make("track", { sound: data, steps, stack: callStack() });
-    };
-    return make("sound", data, { play });
+    return make("sound", data, { play: player({ sound: data }, readParams) });
+  };
+
+  const midi = (channel, options = {}) => {
+    readWhole(channel, "midi(): the channel", 1, 16);
+    const { note = 60 } = readOptions(options, "midi(): options", ["note"]);
+    readWhole(note, "midi(): note", 0, 127);
+    const data = { channel, note };
+    return make("MIDI voice", data, { play: player({ midi: data }, readMidiStep) });
   };
 
   const pattern = (options, tracks) => {
@@ -194,7 +222,7 @@
       const track = dataOf(tracks[i], "track");
       if (track === undefined) {
         throw new TypeError(
-          `pattern(): track ${i + 1} must be the result of .play(steps) on a sound, ` +
+          `pattern(): track ${i + 1} must be the result of .play(steps) on a sound or MIDI voice, ` +
             `got ${show(tracks[i])}`,
         );
       }
@@ -232,7 +260,7 @@
 
   const rng = (seed) => generator(readSeed(seed, "rng(): seed"));
 
-  for (const [name, value] of Object.entries({ sound, pattern, rng })) {
+  for (const [name, value] of Object.entries({ sound, midi, pattern, rng })) {
     Object.defineProperty(globalThis, name, { value });
   }
   Math.random = generator(0);

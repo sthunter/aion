@@ -298,6 +298,8 @@ fn config(device: Option<&str>) -> Config {
         sc_version: "3.14.1".to_owned(),
         headroom_dbfs: -0.5,
         audio_device: device.map(str::to_owned),
+        midi_device: None,
+        midi_offset_ms: 0.0,
         sc_path: None,
     }
 }
