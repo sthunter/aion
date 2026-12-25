@@ -1,5 +1,7 @@
 //! The parts of Open Sound Control that `scsynth` is controlled with.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 /// An argument of a message to send.
 #[derive(Debug, Clone, Copy)]
 pub enum Arg<'a> {
@@ -59,6 +61,32 @@ pub fn bundle(time: u64, messages: &[Vec<u8>]) -> Vec<u8> {
 }
 
 pub const NOW: u64 = 1;
+
+/// The OSC time of the system's clock, which `scsynth` follows as well.
+pub fn now() -> u64 {
+    /// From 1900, where OSC time starts, to 1970.
+    const UNIX_START: u64 = 2_208_988_800 << 32;
+    let unix = SystemTime::now().duration_since(UNIX_EPOCH);
+    after(UNIX_START, unix.unwrap_or_default())
+}
+
+pub fn after(time: u64, duration: Duration) -> u64 {
+    let fraction = (u64::from(duration.subsec_nanos()) << 32) / 1_000_000_000;
+    // OSC time starts over in 2036.
+    time.wrapping_add(duration.as_secs() << 32)
+        .wrapping_add(fraction)
+}
+
+/// How long it is from one OSC time to a later one. 0 if it is not later.
+pub fn between(from: u64, to: u64) -> Duration {
+    let ticks = to.wrapping_sub(from);
+    // The upper half of the range is the past.
+    if ticks > u64::MAX / 2 {
+        return Duration::ZERO;
+    }
+    let nanos = ((ticks & 0xffff_ffff) * 1_000_000_000) >> 32;
+    Duration::new(ticks >> 32, nanos as u32)
+}
 
 /// A received message.
 #[derive(Debug, Clone, PartialEq)]

@@ -84,6 +84,23 @@ A measurement of silence is `null`.
 The `digitakt-1` export is already mono, so to measure mono loss export with
 `--profile stereo`, which replaces the same file.
 
+The user listens with the play command. It loops the file's pattern through the
+speakers until Ctrl-C, or plays one sound or batch once:
+
+```sh
+aion play patterns/first.js
+aion play patterns/first.js --sound kick
+aion play patterns/first.js --preview stereo
+```
+
+The default preview, `digitakt`, is what the hardware does: mono, and a new hit
+on a track cuts off the last one there. `stereo` lets hits ring over each other,
+each for at most 10 seconds after its release, or after its start if it has no
+`duration`.
+Only play something when the user asks for it, as it makes sound and does not
+end by itself. If it reports clipping, lower `amp`. It warns if an engine keeps
+sounding after its `gate` goes to 0.
+
 Add `--json` to read the result as a program. It prints one line:
 
 ```sh
@@ -93,8 +110,11 @@ aion export patterns/first.js --json
 aion analyze exports/kick.wav --json
 ```
 
-Success is `{"ok": true, "result": ..., "diagnostics": [...]}`. Failure has a
-non-zero exit code and is
+Only the play command prints more lines, one object each, while it plays. Each
+has a `type`: `start`, `sound`, `bar`, `clip`, `warning`, `error` or `stop`.
+
+For the others, success is `{"ok": true, "result": ..., "diagnostics": [...]}`.
+Failure has a non-zero exit code and is
 `{"ok": false, "error": {"code": ..., "message": ...}, "diagnostics": [...]}`.
 Each diagnostic has `file`, `line`, `message` and `severity`. If only some sounds
 of an export fail, the others are still written: it counts as a failure, but has

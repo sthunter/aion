@@ -9,14 +9,14 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Once;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use aion_engine::config::Config;
 use aion_engine::engines::Compiler;
 use aion_engine::live::bus::{self, CEILING};
-use aion_engine::live::{Event, Levels, Live, SILENT_VAR};
+use aion_engine::live::{Event, Levels, Live, Preview, SILENT_VAR};
 use aion_engine::osc::{Arg, message, parse};
 use aion_engine::pattern::Params;
 use aion_engine::report::Error;
@@ -25,10 +25,11 @@ use aion_engine::supercollider::{Installation, SearchEnv, resolve};
 use aion_engine::wav::read_float;
 use tempfile::TempDir;
 
-/// A sine at the level `amp` plus the constant `dc`, for `length` seconds.
+/// A sine at the level `amp` plus the constant `dc`, for `length` seconds. The
+/// right channel is `right` times the left one.
 /// From 0.5 to 0.6 seconds, `fault` replaces it with something harmful.
 const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.3, seed = 0, gate = 1,
-	freq = 440, dc = 0, fault = 0, length = 2|
+	freq = 440, dc = 0, fault = 0, length = 2, right = 1|
 	var time = Line.ar(0, length, length, doneAction: 2);
 	var sig = SinOsc.ar(freq, 0, amp) + dc;
 	var zero = DC.ar(0);
@@ -43,9 +44,10 @@ const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.3, seed = 0, gate = 1,
 	];
 	var during = (time >= 0.5) * (time < 0.6);
 	RandSeed.ir(1, seed);
-	Out.ar(out, Select.ar(during * fault, faults) ! 2);
+	Out.ar(out, Select.ar(during * fault, faults) * [1, right]);
 }, metadata: (specs: (
-	amp: [0, 100], freq: [10, 20000, \exp], dc: [-1, 1], fault: [0, 6], length: [0.1, 60]
+	amp: [0, 100], freq: [10, 20000, \exp], dc: [-1, 1], fault: [0, 6], length: [0.1, 60],
+	right: [-1, 1]
 )))
 "#;
 
@@ -120,6 +122,20 @@ fn mean(samples: &[f32]) -> f64 {
 /// Two seconds of what the hardware would get from a tone behind the safety
 /// bus: one channel, as both must be the same.
 fn through_bus(defs: &Defs, silent: bool, tone: &[(&str, f64)]) -> Vec<f32> {
+    let [left, right] = both_through_bus(defs, Preview::Stereo, silent, tone);
+    for (left, right) in left.iter().zip(&right) {
+        assert!(left == right || left.is_nan() && right.is_nan());
+    }
+    left
+}
+
+/// Like [`through_bus`], with the left and the right channel.
+fn both_through_bus(
+    defs: &Defs,
+    preview: Preview,
+    silent: bool,
+    tone: &[(&str, f64)],
+) -> [Vec<f32>; 2] {
     // A score: bundles of one message, each after its size.
     let mut score = Vec::new();
     let mut add = |seconds: u32, message: Vec<u8>| {
@@ -129,7 +145,7 @@ fn through_bus(defs: &Defs, silent: bool, tone: &[(&str, f64)]) -> Vec<f32> {
         score.extend((message.len() as i32).to_be_bytes());
         score.extend(message);
     };
-    for message in bus::setup(silent) {
+    for message in bus::setup(preview, silent) {
         add(0, message);
     }
     add(0, message("/d_recv", &[Arg::Blob(&defs.tone)]));
@@ -166,13 +182,7 @@ fn through_bus(defs: &Defs, silent: bool, tone: &[(&str, f64)]) -> Vec<f32> {
     assert_eq!((wav.rate as usize, wav.channels), (RATE, 2));
     let frames = wav.samples.as_chunks::<2>().0;
     assert!(frames.len() >= 2 * RATE);
-    frames
-        .iter()
-        .map(|[left, right]| {
-            assert!(left == right || left.is_nan() && right.is_nan());
-            *left
-        })
-        .collect()
+    [0, 1].map(|channel| frames.iter().map(|frame| frame[channel]).collect())
 }
 
 /// The samples between two times in seconds.
@@ -239,6 +249,29 @@ fn offline_peaks_are_held_at_the_ceiling() {
 }
 
 #[test]
+fn offline_the_digitakt_preview_is_mono() {
+    let defs = defs();
+    // The average of the channels, as in an export. Opposite ones cancel out.
+    for (right, level) in [(1.0, 0.3), (0.5, 0.225), (0.0, 0.15), (-1.0, 0.0)] {
+        // Also while the limiter works.
+        for loudness in [1.0, 10.0] {
+            let tone = [("amp", 0.3 * loudness), ("right", right)];
+            let preview = Preview::Digitakt;
+            let [left, right_channel] = both_through_bus(&defs, preview, false, &tone);
+            assert!(left == right_channel, "{right}");
+            let expected = (level * loudness).min(CEILING.into()) as f32;
+            let heard = peak(between(&left, 0.5, 2.0));
+            assert!((heard - expected).abs() < 0.01, "{right}: {heard}");
+        }
+    }
+    let tone = [("right", 0.5)];
+    let [left, right] = both_through_bus(&defs, Preview::Stereo, false, &tone);
+    let levels = [left, right].map(|channel| peak(between(&channel, 0.5, 2.0)));
+    assert!((levels[0] - 0.3).abs() < 0.001, "{levels:?}");
+    assert!((levels[1] - 0.15).abs() < 0.001, "{levels:?}");
+}
+
+#[test]
 fn offline_silent_mode_gives_only_zeros() {
     let defs = defs();
     assert!(peak(&through_bus(&defs, false, &[])) > 0.29);
@@ -255,7 +288,7 @@ fn try_boot(
     // SAFETY: nothing in this program reads the environment other than through
     // the standard library, which locks it.
     MUTE.call_once(|| unsafe { std::env::set_var(SILENT_VAR, "1") });
-    let (live, events) = Live::start(config, installation)?;
+    let (live, events) = Live::start(config, installation, Preview::Stereo, Arc::default())?;
     assert!(live.is_silent());
     Ok((live, events))
 }
@@ -290,7 +323,7 @@ fn expect<T>(events: &Receiver<Event>, mut pick: impl FnMut(&Event) -> Option<T>
         if let Some(found) = pick(&event) {
             return found;
         }
-        if !matches!(event, Event::Levels(_)) {
+        if !matches!(event, Event::Levels(_) | Event::Loudest(_)) {
             seen.push(event);
         }
     }
@@ -341,13 +374,19 @@ fn expect_voices(live: &Live, left: i32) {
     }
 }
 
-/// Stops the server. It must have had nothing to report but levels.
+/// Stops the server. It must have had nothing to report but levels and the
+/// starts and ends of voices.
 #[track_caller]
 fn assert_no_problems(live: Live, events: &Receiver<Event>) {
     drop(live);
     let rest: Vec<_> = events
         .iter()
-        .filter(|event| !matches!(event, Event::Levels(_)))
+        .filter(|event| {
+            !matches!(
+                event,
+                Event::Levels(_) | Event::Loudest(_) | Event::Started(_) | Event::Ended(_)
+            )
+        })
         .collect();
     assert_eq!(rest, []);
 }
@@ -483,7 +522,7 @@ fn a_voice_that_cannot_play_is_reported() {
         let about_synthdef =
             matches!(&event, Event::Problem(problem) if problem.contains("SynthDef"));
         assert!(
-            about_synthdef || matches!(event, Event::Levels(_)),
+            about_synthdef || matches!(event, Event::Levels(_) | Event::Loudest(_)),
             "{event:?}"
         );
     }

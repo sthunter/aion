@@ -1,0 +1,386 @@
+//! `aion play` as a user or a program runs it, with the installed
+//! SuperCollider.
+//!
+//! Nothing here makes sound: [`command`] is the only way that a test starts
+//! `aion`, and it sets `AION_SILENT=1`.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Lines, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use aion_engine::supercollider::{SearchEnv, resolve};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.2, seed = 0, gate = 1, freq = 440|
+	var sig = SinOsc.ar(freq, 0, amp) * EnvGen.ar(Env.perc(0.001, 0.1), doneAction: 2);
+	RandSeed.ir(1, seed);
+	Out.ar(out, sig * EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2) ! 2);
+}, metadata: (specs: (freq: [20, 2000, \exp, 0, 440, "Hz"])))
+"#;
+
+/// Half a second in each bar.
+const PATTERN: &str = r#"
+export const low = sound("tone", { freq: 50 }, { seed: 7 })
+export const set = [100, 200].map((freq) => sound("tone", { freq }))
+export default pattern({ bpm: 480, bars: 2 }, [low.play("x... x..x")])
+"#;
+
+/// A library whose `scsynth` notes its process ID in the file `pids`.
+fn library(js: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    for name in ["engines", "stand-ins", "temporary"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    write(
+        "aion.json",
+        r#"{"sc_version": "3.14.1", "sc_path": "stand-ins"}"#,
+    );
+    write("engines/tone.scd", TONE);
+    write("main.js", js);
+    let real = resolve(None, &SearchEnv::from_process()).expect("SuperCollider is installed");
+    let pids = dir.path().join("pids").display().to_string();
+    let note = format!("[ \"$1\" = -v ] || echo $$ >> '{pids}'");
+    for (name, note, real) in [
+        ("sclang", "", real.sclang),
+        ("scsynth", &note, real.scsynth),
+    ] {
+        let script = format!("#!/bin/sh\n{note}\nexec '{}' \"$@\"\n", real.display());
+        let path = dir.path().join("stand-ins").join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir
+}
+
+/// The process IDs of every `scsynth` that ran.
+fn pids(library: &TempDir) -> Vec<u32> {
+    let text = fs::read_to_string(library.path().join("pids")).unwrap_or_default();
+    text.lines().map(|line| line.parse().unwrap()).collect()
+}
+
+fn command(library: &TempDir, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_aion"));
+    command
+        .args(args)
+        .current_dir(library.path())
+        .env("AION_SILENT", "1")
+        .env("TMPDIR", library.path().join("temporary"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // As a shell does it, so that Ctrl-C reaches only this program.
+        .process_group(0);
+    command
+}
+
+/// `aion play` while it runs.
+struct Playing {
+    child: Child,
+    /// `None` once it is closed.
+    lines: Option<Lines<BufReader<ChildStdout>>>,
+}
+
+impl Playing {
+    fn start(library: &TempDir, args: &[&str]) -> Self {
+        let mut child = command(library, args).spawn().unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        Self {
+            child,
+            lines: Some(lines),
+        }
+    }
+
+    fn line(&mut self) -> Option<String> {
+        self.lines.as_mut()?.next().map(Result::unwrap)
+    }
+
+    /// The next line, which has to be JSON on its own.
+    #[track_caller]
+    fn next(&mut self) -> Value {
+        let line = self.line().expect("there is no other line");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"))
+    }
+
+    #[track_caller]
+    fn next_of(&mut self, kind: &str) -> Value {
+        loop {
+            let line = self.next();
+            if line["type"] == kind {
+                return line;
+            }
+        }
+    }
+
+    /// Sends a signal to the whole process group, as a terminal does.
+    fn signal(&self, name: &str) {
+        let mut kill = Command::new("/bin/kill");
+        kill.args([&format!("-{name}"), "--", &format!("-{}", self.child.id())]);
+        assert!(kill.status().unwrap().success());
+    }
+
+    fn wait(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "aion is still running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn errors(&mut self) -> String {
+        let mut text = String::new();
+        let mut errors = self.child.stderr.take().unwrap();
+        errors.read_to_string(&mut text).unwrap();
+        text
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        // After a failed test. This ends its scsynth too.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn is_running(pid: u32) -> bool {
+    let mut kill = Command::new("/bin/sh");
+    kill.args(["-c", "kill -0 \"$0\" 2>/dev/null", &pid.to_string()]);
+    kill.status().unwrap().success()
+}
+
+/// Nothing is left of an `aion play` that ended.
+#[track_caller]
+fn assert_clean(library: &TempDir, count: usize) {
+    let pids = pids(library);
+    assert_eq!(pids.len(), count);
+    for pid in pids {
+        assert!(!is_running(pid), "scsynth {pid} is still running");
+    }
+    let left = fs::read_dir(library.path().join("temporary")).unwrap();
+    let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn json_lines_arrive_while_it_plays_until_ctrl_c() {
+    let library = library(PATTERN);
+    let mut aion = Playing::start(&library, &["play", "main.js", "--json"]);
+    let start = aion.next();
+    assert_eq!(start["type"], "start");
+    assert_eq!(start["file"], "main.js");
+    assert_eq!(start["preview"], "digitakt");
+    assert_eq!(start["device"], Value::Null);
+    assert_eq!(start["silent"], true);
+    assert_eq!(start["sounds"], Value::Null);
+    assert_eq!(start["pattern"]["bpm"], 480.0);
+    assert_eq!(start["pattern"]["tracks"][0]["engine"], "tone");
+    let pid = pids(&library)[0];
+
+    let mut times = Vec::new();
+    for (cycle, bar) in [(1, 1), (1, 2), (2, 1), (2, 2), (3, 1)] {
+        let line = aion.next();
+        times.push(Instant::now());
+        assert_eq!(line, json!({"type": "bar", "cycle": cycle, "bar": bar}));
+    }
+    // They come one at a time, as each bar starts.
+    for pair in times.windows(2) {
+        let bar = (pair[1] - pair[0]).as_secs_f64();
+        assert!((0.3..0.7).contains(&bar), "{bar}");
+    }
+    assert!(is_running(pid));
+
+    aion.signal("INT");
+    let interrupted = Instant::now();
+    let stop = aion.next_of("stop");
+    assert_eq!(stop, json!({"type": "stop", "reason": "interrupted"}));
+    assert_eq!(aion.line(), None);
+    assert_eq!(aion.wait().code(), Some(0));
+    assert!(interrupted.elapsed() < Duration::from_secs(2));
+    assert_eq!(aion.errors(), "");
+    assert_clean(&library, 1);
+}
+
+#[test]
+fn a_crash_of_scsynth_does_not_end_the_pattern() {
+    let library = library(PATTERN);
+    let mut aion = Playing::start(&library, &["play", "main.js", "--json"]);
+    aion.next_of("bar");
+    let first = pids(&library)[0];
+    let kill = Command::new("/bin/kill")
+        .args(["-9", &first.to_string()])
+        .status();
+    assert!(kill.unwrap().success());
+    let warning = aion.next_of("warning");
+    let message = warning["message"].as_str().unwrap();
+    assert!(message.contains("signal 9"), "{message}");
+    let warning = aion.next_of("warning");
+    assert_eq!(warning["message"], "scsynth runs again");
+    aion.next_of("bar");
+    aion.next_of("bar");
+    aion.signal("INT");
+    let mut line = aion.next();
+    while line["type"] == "bar" {
+        line = aion.next();
+    }
+    assert_eq!(line, json!({"type": "stop", "reason": "interrupted"}));
+    assert_eq!(aion.wait().code(), Some(0));
+    assert_clean(&library, 2);
+}
+
+#[test]
+fn the_pattern_goes_on_where_it_was_after_being_suspended() {
+    let library = library(PATTERN);
+    let mut aion = Playing::start(&library, &["play", "main.js", "--json"]);
+    aion.next_of("bar");
+    aion.signal("STOP");
+    std::thread::sleep(Duration::from_secs(2));
+    aion.signal("CONT");
+    let warning = aion.next();
+    assert_eq!(warning["type"], "warning");
+    let message = warning["message"].as_str().unwrap();
+    assert!(message.contains("held up for"), "{message}");
+    let resumed = Instant::now();
+    // Not all at once, although their time has passed.
+    for (cycle, bar) in [(1, 2), (2, 1), (2, 2)] {
+        let line = json!({"type": "bar", "cycle": cycle, "bar": bar});
+        assert_eq!(aion.next(), line);
+    }
+    assert!(resumed.elapsed() > Duration::from_millis(900));
+    aion.signal("INT");
+    assert_eq!(aion.next_of("stop")["reason"], "interrupted");
+    assert_eq!(aion.wait().code(), Some(0));
+    assert_clean(&library, 1);
+}
+
+#[test]
+fn a_batch_names_each_sound_and_exits() {
+    let library = library(PATTERN);
+    let args = ["play", "main.js", "--sound", "set", "--json"];
+    let mut aion = Playing::start(&library, &args);
+    assert_eq!(aion.next()["sounds"], json!(["set-1", "set-2"]));
+    for (name, freq) in [("set-1", 100.0), ("set-2", 200.0)] {
+        let sound = json!({
+            "type": "sound", "name": name, "engine": "tone", "params": {"freq": freq},
+            "duration": null, "seed": 0, "vary": false,
+        });
+        assert_eq!(aion.next(), sound);
+    }
+    assert_eq!(aion.next(), json!({"type": "stop", "reason": "finished"}));
+    assert_eq!(aion.wait().code(), Some(0));
+    assert_clean(&library, 1);
+}
+
+#[test]
+fn text_shows_the_pattern_tempo_and_bars() {
+    let library = library(PATTERN);
+    let mut aion = Playing::start(&library, &["play", "main.js", "--preview", "stereo"]);
+    let mut text = Vec::new();
+    while text.last().is_none_or(|line| line != "cycle 2, bar 1") {
+        text.push(aion.line().unwrap());
+    }
+    aion.signal("INT");
+    let expected = [
+        "playing main.js",
+        "  preview stereo, to the default output, muted by AION_SILENT",
+        "  pattern: 480 bpm, bars 2, swing 50, seed 0",
+        "    track 1: x...x..x  tone { freq: 50 }, seed 7",
+        "cycle 1, bar 1",
+        "cycle 1, bar 2",
+        "cycle 2, bar 1",
+    ];
+    assert_eq!(text, expected);
+    assert_eq!(aion.line().unwrap(), "stopped");
+    assert_eq!(aion.wait().code(), Some(0));
+
+    let mut aion = Playing::start(&library, &["play", "main.js", "--sound", "low"]);
+    let text: Vec<_> = std::iter::from_fn(|| aion.line()).collect();
+    assert_eq!(text[0], "playing main.js: low");
+    assert_eq!(text[2..], ["low: tone { freq: 50 }, seed 7", "stopped"]);
+    assert_eq!(aion.wait().code(), Some(0));
+}
+
+#[test]
+fn it_ends_when_nobody_reads_its_output() {
+    let library = library(PATTERN);
+    let mut aion = Playing::start(&library, &["play", "main.js", "--json"]);
+    aion.next_of("bar");
+    aion.lines = None;
+    assert_eq!(aion.wait().code(), Some(1));
+    assert_clean(&library, 1);
+}
+
+#[test]
+fn wrong_usage_is_a_line_too() {
+    let library = library(PATTERN);
+    let run = |args: &[&str]| -> (Option<i32>, Value) {
+        let output = command(&library, args).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        (output.status.code(), serde_json::from_str(&text).unwrap())
+    };
+    for (args, problem) in [
+        (&["play", "--json"][..], "<FILE>"),
+        (&["--json", "play"], "<FILE>"),
+        (&["play", "main.js", "--preview", "foo", "--json"], "'foo'"),
+        (&["play", "main.js", "--loud", "--json"], "'--loud'"),
+    ] {
+        let (code, line) = run(args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert_eq!(line["type"], "error", "{line}");
+        assert_eq!(line["code"], "usage", "{line}");
+        assert_eq!(line["diagnostics"], json!([]), "{line}");
+        assert!(
+            line["message"].as_str().unwrap().contains(problem),
+            "{line}"
+        );
+    }
+    let (code, line) = run(&["play", "--help", "--json"]);
+    assert_eq!((code, &line["type"]), (Some(0), &json!("help")));
+
+    // Other commands keep their envelope, whatever their arguments are called.
+    for args in [&["export", "--json"][..], &["check", "play", "--json"]] {
+        let (code, line) = run(args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert_eq!(line["ok"], false, "{line}");
+        assert_eq!(line["error"]["code"], "usage", "{line}");
+        assert_eq!(line["type"], Value::Null, "{line}");
+    }
+}
+
+#[test]
+fn errors_are_lines_too() {
+    let library = library(r#"export const wild = sound("tone", { freq: 1 })"#);
+    let run = |args: &[&str]| {
+        let output = command(&library, args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+        lines.collect::<Vec<Value>>()
+    };
+
+    let lines = run(&["play", "main.js", "--sound", "wild", "--json"]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["type"], "error");
+    assert_eq!(lines[0]["code"], "play_failed");
+    assert_eq!(lines[0]["diagnostics"][0]["file"], "main.js");
+    assert_eq!(lines[0]["diagnostics"][0]["line"], 1);
+    // Nothing was started for it.
+    assert_clean(&library, 0);
+
+    fs::write(library.path().join("main.js"), PATTERN).unwrap();
+    let lines = run(&["play", "main.js", "--device", "No Such Device", "--json"]);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["code"], "audio_device_not_found");
+    let message = lines[0]["message"].as_str().unwrap();
+    assert!(message.contains("\"No Such Device\""), "{message}");
+    assert_eq!(lines[1], json!({"type": "stop", "reason": "failed"}));
+    assert_clean(&library, 1);
+}

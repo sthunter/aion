@@ -168,7 +168,8 @@ fn target_level(config: &Config) -> Result<f64, Error> {
     .with_diagnostic(Diagnostic::error(message).in_file(config::FILE_NAME)))
 }
 
-fn select<'a>(
+/// The sounds that `name` stands for: one, or those of a batch.
+pub(crate) fn select<'a>(
     evaluation: &'a Evaluation,
     file: &Path,
     name: Option<&str>,

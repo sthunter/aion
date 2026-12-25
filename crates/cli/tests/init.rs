@@ -1,8 +1,9 @@
 //! `aion init` with the installed SuperCollider. Engines are rendered offline
-//! with `scsynth -N`, so nothing makes sound.
+//! with `scsynth -N`, and `aion play` is muted, so nothing makes sound.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -167,6 +168,32 @@ fn blocks<'a>(guide: &'a str, language: &str) -> Vec<&'a str> {
     found
 }
 
+/// Runs `aion play`, muted, until it says that something plays.
+#[track_caller]
+fn assert_plays(root: &Path, args: &[&str]) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aion"))
+        .args(args)
+        .arg("--json")
+        .env("AION_SILENT", "1")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let plays = lines.by_ref().map_while(Result::ok).any(|line| {
+        let line: Value = serde_json::from_str(&line).unwrap();
+        line["type"] == "bar" || line["type"] == "sound"
+    });
+    let mut kill = Command::new("/bin/kill");
+    kill.args(["-INT", &child.id().to_string()]);
+    assert!(kill.status().unwrap().success());
+    // Reads the rest, so that it can end.
+    lines.for_each(drop);
+    assert!(child.wait().unwrap().success(), "{args:?}");
+    assert!(plays, "{args:?}");
+}
+
 #[test]
 fn everything_the_guide_shows_works() {
     let (_dir, root) = library();
@@ -190,6 +217,10 @@ fn everything_the_guide_shows_works() {
     for command in &commands {
         let args: Vec<_> = command.split_whitespace().collect();
         assert_eq!(args[0], "aion", "{command}");
+        if args[1] == "play" {
+            assert_plays(&root, &args[1..]);
+            continue;
+        }
         let output = aion(&root, &args[1..]);
         assert!(output.status.success(), "{command}: {output:?}");
     }
