@@ -2,19 +2,27 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use aion_engine::analyze::{self, Analysis};
-use aion_engine::check::{self, Checked, Inspected, InspectedSound, SoundSettings};
+use aion_engine::check::{
+    self, Checked, Inspected, InspectedPattern, InspectedSound, SoundSettings,
+};
 use aion_engine::diagnostic::Diagnostic;
 use aion_engine::engines::{ParamSpec, Status, Warp};
 use aion_engine::export::{self, Exported, Profile};
 use aion_engine::init::{self, Initialized};
+use aion_engine::live::Preview;
 use aion_engine::pattern::Params;
+use aion_engine::play::{self, Line, Playback, Reason, Request, Start};
 use aion_engine::report::{Envelope, Error};
 use aion_engine::supercollider::SearchEnv;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+
+mod signals;
 
 /// Make Digitakt samples and patterns from JavaScript, with SuperCollider.
 #[derive(Parser)]
@@ -46,6 +54,19 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         profile: ProfileArg,
     },
+    /// Loop the pattern of a .js file through the speakers until Ctrl-C.
+    Play {
+        /// The .js file, from the library root.
+        file: PathBuf,
+        /// Play this sound (kick, kicks-3) or batch (kicks) once instead.
+        #[arg(long)]
+        sound: Option<String>,
+        #[arg(long, value_enum, default_value_t)]
+        preview: PreviewArg,
+        /// The audio output to use instead of audio_device in aion.json.
+        #[arg(long)]
+        device: Option<String>,
+    },
     /// Measure a WAV file: levels, loudness, brightness, onsets and more.
     Analyze {
         /// A 16-bit, 24-bit or 32-bit float WAV.
@@ -61,6 +82,24 @@ enum ProfileArg {
     Digitakt1,
     /// 48 kHz, 24-bit, stereo.
     Stereo,
+}
+
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum PreviewArg {
+    /// Mono, and a new hit cuts off the last one on its track.
+    #[default]
+    Digitakt,
+    /// Stereo, and hits ring over each other.
+    Stereo,
+}
+
+impl From<PreviewArg> for Preview {
+    fn from(preview: PreviewArg) -> Self {
+        match preview {
+            PreviewArg::Digitakt => Preview::Digitakt,
+            PreviewArg::Stereo => Preview::Stereo,
+        }
+    }
 }
 
 impl From<ProfileArg> for Profile {
@@ -104,6 +143,20 @@ fn main() -> ExitCode {
                 |root, env| export::export(root, env, &file, sound.as_deref(), profile.into()),
                 show_exported,
                 export_failure,
+            ),
+            Some(Command::Play {
+                file,
+                sound,
+                preview,
+                device,
+            }) => run_playback(
+                cli.json,
+                &Request {
+                    file: &file,
+                    sound: sound.as_deref(),
+                    preview: preview.into(),
+                    device: device.as_deref(),
+                },
             ),
         },
         Err(e) if e.kind() == ErrorKind::DisplayHelp => {
@@ -150,13 +203,7 @@ fn run_partly<T: Serialize>(
     show: impl FnOnce(&T) -> String,
     failure: impl FnOnce(&T) -> Option<Error>,
 ) -> ExitCode {
-    let result = std::env::current_dir()
-        .map_err(|e| {
-            let message = format!("could not find the current directory: {e}");
-            Error::new("library_unreadable", message)
-        })
-        .and_then(|root| command(&root, &SearchEnv::from_process()));
-    match result {
+    match library_root().and_then(|root| command(&root, &SearchEnv::from_process())) {
         Ok((result, diagnostics)) => {
             let error = failure(&result);
             if json {
@@ -194,6 +241,116 @@ fn run_partly<T: Serialize>(
             ExitCode::FAILURE
         }
     }
+}
+
+fn library_root() -> Result<PathBuf, Error> {
+    std::env::current_dir().map_err(|e| {
+        let message = format!("could not find the current directory: {e}");
+        Error::new("library_unreadable", message)
+    })
+}
+
+/// Runs `aion play`, which prints lines while it plays.
+fn run_playback(json: bool, request: &Request) -> ExitCode {
+    let prepared =
+        library_root().and_then(|root| play::prepare(&root, &SearchEnv::from_process(), request));
+    let (playback, warnings) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            print_line(json, &error.into());
+            return ExitCode::FAILURE;
+        }
+    };
+    for warning in warnings {
+        print_line(json, &Line::Warning(warning));
+    }
+
+    // Until here, Ctrl-C just ends the program.
+    let stop = Arc::new(AtomicBool::new(false));
+    signals::stop_on_signal(&stop);
+    let (reason, printed) = play_and_print(playback, &stop, json);
+    if printed && reason != Reason::Failed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Plays on another thread, so that a terminal that is slow to print does not
+/// hold up the beat. Also returns whether everything was printed.
+fn play_and_print(playback: Playback, stop: &Arc<AtomicBool>, json: bool) -> (Reason, bool) {
+    let (sender, lines) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let player = scope.spawn(move || playback.run(stop.clone(), &sender));
+        let mut printed = true;
+        for line in lines {
+            if printed && !print_line(json, &line) {
+                // Nobody reads this any more.
+                printed = false;
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+        (player.join().unwrap_or(Reason::Failed), printed)
+    })
+}
+
+/// Prints one line of `aion play`. Returns whether that worked.
+fn print_line(json: bool, line: &Line) -> bool {
+    let text = if json {
+        serde_json::to_string(line).unwrap_or_else(|e| {
+            let message = format!("could not encode a line: {e}");
+            serde_json::json!({"type": "error", "code": "internal", "message": message}).to_string()
+        })
+    } else {
+        match line {
+            Line::Start(start) => show_start(start),
+            Line::Sound(sound) => show_sound(sound),
+            Line::Bar { cycle, bar } => format!("cycle {cycle}, bar {bar}"),
+            Line::Clip { over_db } => {
+                format!("clipping: {over_db:.1} dB too loud, held back by the limiter; lower amp")
+            }
+            Line::Warning(warning) => {
+                print_diagnostics(std::slice::from_ref(warning));
+                return true;
+            }
+            Line::Error {
+                message,
+                diagnostics,
+                ..
+            } => {
+                print_diagnostics(diagnostics);
+                let _ = writeln!(std::io::stderr(), "aion: {message}");
+                return true;
+            }
+            Line::Stop { .. } => "stopped".to_owned(),
+        }
+    };
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{}", text.trim_end())
+        .and_then(|()| stdout.flush())
+        .is_ok()
+}
+
+// Writing to a string cannot fail.
+fn show_start(start: &Start) -> String {
+    let mut text = format!("playing {}", start.file);
+    if let Some(sounds) = &start.sounds {
+        let _ = write!(text, ": {}", sounds.join(", "));
+    }
+    let preview = match start.preview {
+        Preview::Digitakt => "digitakt (mono)",
+        Preview::Stereo => "stereo",
+    };
+    let device = start.device.as_deref().unwrap_or("the default output");
+    let _ = write!(text, "\n  preview {preview}, to {device}");
+    if start.silent {
+        text.push_str(", muted by AION_SILENT");
+    }
+    text.push('\n');
+    if let Some(pattern) = &start.pattern {
+        text.push_str(&show_pattern(pattern));
+    }
+    text
 }
 
 fn print_diagnostics(diagnostics: &[Diagnostic]) {
@@ -245,24 +402,29 @@ fn show_inspected(inspected: &Inspected) -> String {
             }
         }
         if let Some(pattern) = &file.pattern {
-            let _ = writeln!(
-                text,
-                "  pattern: {} bpm, bars {}, swing {}, seed {}",
-                pattern.bpm, pattern.bars, pattern.swing, pattern.seed
-            );
-            for (index, track) in pattern.tracks.iter().enumerate() {
-                let steps: String = track
-                    .steps
-                    .iter()
-                    .map(|step| if step.is_some() { 'x' } else { '.' })
-                    .collect();
-                let settings = show_settings(&track.sound);
-                let _ = writeln!(text, "    track {}: {steps}  {settings}", index + 1);
-                for (step, params) in track.steps.iter().enumerate() {
-                    if let Some(params) = params.as_ref().filter(|params| !params.is_empty()) {
-                        let _ = writeln!(text, "      step {}: {}", step + 1, show_params(params));
-                    }
-                }
+            text.push_str(&show_pattern(pattern));
+        }
+    }
+    text
+}
+
+// Writing to a string cannot fail.
+fn show_pattern(pattern: &InspectedPattern) -> String {
+    let mut text = format!(
+        "  pattern: {} bpm, bars {}, swing {}, seed {}\n",
+        pattern.bpm, pattern.bars, pattern.swing, pattern.seed
+    );
+    for (index, track) in pattern.tracks.iter().enumerate() {
+        let steps: String = track
+            .steps
+            .iter()
+            .map(|step| if step.is_some() { 'x' } else { '.' })
+            .collect();
+        let settings = show_settings(&track.sound);
+        let _ = writeln!(text, "    track {}: {steps}  {settings}", index + 1);
+        for (step, params) in track.steps.iter().enumerate() {
+            if let Some(params) = params.as_ref().filter(|params| !params.is_empty()) {
+                let _ = writeln!(text, "      step {}: {}", step + 1, show_params(params));
             }
         }
     }

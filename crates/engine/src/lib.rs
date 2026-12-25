@@ -13,6 +13,7 @@ pub mod live;
 pub mod master;
 pub mod osc;
 pub mod pattern;
+pub mod play;
 mod process;
 pub mod render;
 pub mod report;

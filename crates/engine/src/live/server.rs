@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use super::bus;
+use super::{Preview, bus};
 use crate::config;
 use crate::osc::{self, Arg, Message, message};
 use crate::process::{Guarded, Scratch};
@@ -40,6 +40,7 @@ pub(super) struct Settings {
     pub scsynth: PathBuf,
     /// The default output if `None`.
     pub device: Option<String>,
+    pub preview: Preview,
     pub silent: bool,
     /// Set to give up waiting.
     pub stopping: Arc<AtomicBool>,
@@ -107,7 +108,7 @@ impl Server {
             ));
         }
 
-        for message in bus::setup(settings.silent) {
+        for message in bus::setup(settings.preview, settings.silent) {
             server.send(&message)?;
             // The SynthDef has to be there before the synth starts.
             let request = server.sync()?;
@@ -224,8 +225,8 @@ impl Server {
         Err(Error::new(
             "audio_device_not_found",
             format!(
-                "there is no audio output called {wanted:?}; set audio_device in {} to the exact \
-                 name of one of these, or remove it to use the default output: {}",
+                "there is no audio output called {wanted:?}; set --device or audio_device in {} \
+                 to the exact name of one of these, or neither to use the default output: {}",
                 config::FILE_NAME,
                 devices.join(", ")
             ),
@@ -337,10 +338,12 @@ impl Server {
     /// Stops the sound and lets `scsynth` close the audio device by itself. The
     /// error says why it had to be killed, or how it crashed.
     pub fn quit(mut self) -> Result<(), String> {
-        // Without this, scsynth 3.14.1 crashes as it quits: it cannot clean up
-        // the limiter of a synth that still runs.
+        // As it quits, scsynth 3.14.1 crashes if a synth still runs: it cannot
+        // clean up a limiter, and it unloads the code of the others too early.
+        // Voices that are still to come would start after the rest was freed.
         let sent = self
-            .send(&message("/g_deepFree", &[Arg::Int(0)]))
+            .send(&message("/clearSched", &[]))
+            .and_then(|()| self.send(&message("/g_deepFree", &[Arg::Int(0)])))
             .and_then(|()| self.send(&message("/quit", &[])));
         sent.map_err(|e| e.message)?;
         let deadline = Instant::now() + QUIT;

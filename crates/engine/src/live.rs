@@ -13,8 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use serde::Serialize;
+
 use crate::config::Config;
-use crate::osc::{Message, Value};
+use crate::osc::{Message, NOW, Value};
 use crate::pattern::Params;
 use crate::render::problem;
 use crate::report::Error;
@@ -33,15 +35,33 @@ const RESTARTS: [Duration; 3] = [
     Duration::from_secs(2),
 ];
 
+/// What live audio is meant to sound like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Preview {
+    /// In mono, as an export for a Digitakt 1 would be.
+    #[default]
+    Digitakt,
+    Stereo,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// Sent 20 times a second.
     Levels(Levels),
+    /// The voice with this node ID is gone, however it ended.
+    Ended(i32),
+    /// This voice was cut off, but it was still there [`bus::CUT_LIMIT`] later
+    /// and had to be freed.
+    Overdue(i32),
+    /// `scsynth` got to the mark with this number. It works ahead of what is
+    /// heard, by as much as the audio device needs, and so do the other events.
+    Marked(i32),
     /// Something did not play as asked, such as a voice of an engine that is
     /// not loaded.
     Problem(String),
     /// `scsynth` died, for this reason, and is being started again. All voices
-    /// are gone.
+    /// are gone, without an [`Event::Ended`].
     Crashed(String),
     /// `scsynth` runs again, with the same engines.
     Recovered,
@@ -57,6 +77,9 @@ pub struct Levels {
     pub peak: [f32; 2],
     /// Since the last report.
     pub rms: [f32; 2],
+    /// Like `peak`, but before the limiter. Above [`bus::CEILING`], it says how
+    /// far the limiter has to turn the sound down.
+    pub unlimited: [f32; 2],
 }
 
 impl Levels {
@@ -64,11 +87,13 @@ impl Levels {
         if message.address != bus::LEVELS {
             return None;
         }
-        // After the node and reply IDs, a peak and an RMS for each channel.
+        // After the node and reply IDs, a peak and an RMS for each channel. Two
+        // of the channels are what goes into the limiter.
         let level = |at: usize| Some(message.args.get(at)?.number()? as f32);
         Some(Self {
             peak: [level(2)?, level(4)?],
             rms: [level(3)?, level(5)?],
+            unlimited: [level(6)?, level(8)?],
         })
     }
 }
@@ -101,15 +126,20 @@ struct Load {
 impl Live {
     /// Starts `scsynth` on the output `audio_device`. It is silent if
     /// [`SILENT_VAR`] says so. The events have to be received, or they pile up.
+    ///
+    /// Setting `stopping` ends the sound at once, also while this still waits
+    /// for `scsynth`. Dropping the result sets it too.
     pub fn start(
         config: &Config,
         installation: &Installation,
+        preview: Preview,
+        stopping: Arc<AtomicBool>,
     ) -> Result<(Self, Receiver<Event>), Error> {
         let silent = std::env::var_os(SILENT_VAR).is_some_and(|v| !v.is_empty() && v != "0");
-        let stopping = Arc::new(AtomicBool::new(false));
         let settings = Settings {
             scsynth: installation.binaries.scsynth.clone(),
             device: config.audio_device.clone(),
+            preview,
             silent,
             stopping: stopping.clone(),
         };
@@ -165,12 +195,40 @@ impl Live {
     /// Starts a voice now and returns its node ID. `None` while `scsynth` is
     /// being restarted: the voice is left out.
     pub fn play(&self, engine: &str, params: &Params, seed: u32) -> Option<i32> {
-        let link = lock(&self.link);
-        let link = link.as_ref()?;
+        self.play_at(NOW, engine, params, seed)
+    }
+
+    /// Like [`Live::play`] for a voice that starts at an OSC time, see
+    /// [`crate::osc::now`].
+    pub fn play_at(&self, time: u64, engine: &str, params: &Params, seed: u32) -> Option<i32> {
         let id = bus::voice_id(self.voices.fetch_add(1, Ordering::Relaxed));
-        let voice = bus::voice(engine, id, seed, params);
-        link.socket.send(&voice).ok()?;
+        self.send(&bus::voice(time, engine, id, seed, params))?;
         Some(id)
+    }
+
+    /// Sets the gate of a voice to 0 at an OSC time. How long it still sounds
+    /// is up to its engine.
+    pub fn release_at(&self, time: u64, voice: i32) {
+        self.send(&bus::release(time, voice));
+    }
+
+    /// Like [`Live::release_at`], but the voice is freed if it does not end
+    /// within [`bus::CUT_LIMIT`]. [`Event::Overdue`] reports that.
+    pub fn cut_at(&self, time: u64, voice: i32) {
+        self.send(&bus::release(time, voice));
+        self.send(&bus::end(time, voice));
+    }
+
+    /// Asks for an [`Event::Marked`] at an OSC time, with a number above 0. It
+    /// tells which of the events belong to what plays from then on.
+    pub fn mark_at(&self, time: u64, number: i32) {
+        self.send(&bus::mark(time, number));
+    }
+
+    /// `None` if `scsynth` is not there.
+    fn send(&self, packet: &[u8]) -> Option<()> {
+        let link = lock(&self.link);
+        link.as_ref()?.socket.send(packet).ok().map(drop)
     }
 
     /// The process ID of `scsynth`, unless it is being restarted.
@@ -269,10 +327,10 @@ impl Supervisor {
             }
             match server.next()? {
                 Some(Heard::Message(message)) => {
-                    if let Some(packet) = bus::clean_up(&message) {
+                    if let Some(voice) = bus::ended(&message) {
                         // It fails only if scsynth just died, which the next
                         // round notices.
-                        let _ = server.send(&packet);
+                        let _ = server.send(&bus::clean_up(voice));
                     }
                     self.hear(&message);
                 }
@@ -290,6 +348,15 @@ impl Supervisor {
     fn hear(&mut self, message: &Message) {
         if let Some(levels) = Levels::read(message) {
             return self.tell(Event::Levels(levels));
+        }
+        if let Some(voice) = bus::ended(message) {
+            return self.tell(Event::Ended(voice));
+        }
+        if let Some(number) = bus::marked(message) {
+            return self.tell(Event::Marked(number));
+        }
+        if let Some(voice) = bus::overdue(message) {
+            return self.tell(Event::Overdue(voice));
         }
         if message.args.first().and_then(Value::text) == Some("/d_load")
             && let Some(failure) = describe_failure(message)

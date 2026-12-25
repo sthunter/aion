@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -50,14 +51,14 @@ pub struct InspectedFile {
     pub pattern: Option<InspectedPattern>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InspectedSound {
     pub name: String,
     #[serde(flatten)]
     pub settings: SoundSettings,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SoundSettings {
     pub engine: String,
     pub params: Params,
@@ -72,7 +73,7 @@ pub struct InspectedBatch {
     pub sounds: Vec<InspectedSound>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InspectedPattern {
     pub bpm: f64,
     pub bars: u32,
@@ -81,7 +82,7 @@ pub struct InspectedPattern {
     pub tracks: Vec<InspectedTrack>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InspectedTrack {
     #[serde(flatten)]
     pub sound: SoundSettings,
@@ -233,21 +234,39 @@ fn validate(files: &[Source], build: &Build) -> Vec<Diagnostic> {
         }
     }
     for (file, evaluation) in files {
-        let tracks = evaluation.pattern.iter().flat_map(|p| &p.structure.tracks);
-        for (index, track) in tracks.enumerate() {
-            let label = format!("track {}", index + 1);
-            problems.check_sound(file, evaluation, &label, &track.sound);
-            for (step, params) in track.steps.iter().enumerate() {
-                let Some(params) = params else { continue };
-                let label = format!("{label}, step {}", step + 1);
-                let origin = track.origin.as_ref();
-                let engine = &track.sound.engine;
-                let source = (file.as_str(), evaluation);
-                problems.check_params(source, &label, engine, params, origin, "play");
-            }
-        }
+        problems.check_pattern(file, evaluation);
     }
     problems.diagnostics
+}
+
+/// Compares the pattern of one file with the specs of its engines. Does not
+/// report engines that do not compile, see [`broken_engines`].
+pub(crate) fn check_pattern(file: &str, evaluation: &Evaluation, build: &Build) -> Vec<Diagnostic> {
+    let mut problems = Problems {
+        build,
+        seen: HashSet::new(),
+        diagnostics: Vec::new(),
+    };
+    problems.check_pattern(file, evaluation);
+    problems.diagnostics
+}
+
+/// Why any of `engines` do not compile.
+pub(crate) fn broken_engines(build: &Build, engines: &[Arc<str>]) -> Vec<Diagnostic> {
+    let is_broken = |name: &str| {
+        let engine = build.engines.iter().find(|engine| engine.name == name);
+        engine.is_some_and(|engine| engine.specs.is_none())
+    };
+    let files: HashSet<_> = engines
+        .iter()
+        .filter(|name| is_broken(name))
+        .map(|name| format!("{DIRECTORY}/{name}.scd"))
+        .collect();
+    let causes = build.diagnostics.iter();
+    causes
+        .filter(|cause| cause.file.as_ref().is_some_and(|file| files.contains(file)))
+        .cloned()
+        .collect()
 }
 
 /// Compares one sound with the specs of its engine. Does not report that the
@@ -276,6 +295,22 @@ struct Problems<'a> {
 }
 
 impl<'a> Problems<'a> {
+    fn check_pattern(&mut self, file: &str, evaluation: &'a Evaluation) {
+        let tracks = evaluation.pattern.iter().flat_map(|p| &p.structure.tracks);
+        for (index, track) in tracks.enumerate() {
+            let label = format!("track {}", index + 1);
+            self.check_sound(file, evaluation, &label, &track.sound);
+            for (step, params) in track.steps.iter().enumerate() {
+                let Some(params) = params else { continue };
+                let label = format!("{label}, step {}", step + 1);
+                let origin = track.origin.as_ref();
+                let engine = &track.sound.engine;
+                let source = (file, evaluation);
+                self.check_params(source, &label, engine, params, origin, "play");
+            }
+        }
+    }
+
     fn check_sound(&mut self, file: &str, evaluation: &Evaluation, label: &str, sound: &'a Sound) {
         let source = (file, evaluation);
         let origin = sound.origin.as_ref();
@@ -377,13 +412,13 @@ fn list<'a>(names: impl Iterator<Item = &'a str>) -> String {
 fn inspect_file(file: &str, evaluation: &Evaluation) -> InspectedFile {
     InspectedFile {
         file: file.to_owned(),
-        sounds: evaluation.sounds.iter().map(inspect_sound).collect(),
+        sounds: inspect_sounds(&evaluation.sounds),
         batches: evaluation
             .batches
             .iter()
             .map(|batch| InspectedBatch {
                 name: batch.name.clone(),
-                sounds: batch.sounds.iter().map(inspect_sound).collect(),
+                sounds: inspect_sounds(&batch.sounds),
             })
             .collect(),
         pattern: evaluation
@@ -393,14 +428,21 @@ fn inspect_file(file: &str, evaluation: &Evaluation) -> InspectedFile {
     }
 }
 
-fn inspect_sound(named: &NamedSound) -> InspectedSound {
+fn inspect_sounds(sounds: &[NamedSound]) -> Vec<InspectedSound> {
+    let sounds = sounds.iter();
+    sounds
+        .map(|named| inspect_sound(&named.name, &named.sound))
+        .collect()
+}
+
+pub(crate) fn inspect_sound(name: &str, sound: &Sound) -> InspectedSound {
     InspectedSound {
-        name: named.name.clone(),
-        settings: settings(&named.sound),
+        name: name.to_owned(),
+        settings: settings(sound),
     }
 }
 
-fn inspect_pattern(structure: &Structure) -> InspectedPattern {
+pub(crate) fn inspect_pattern(structure: &Structure) -> InspectedPattern {
     InspectedPattern {
         bpm: structure.bpm,
         bars: structure.bars,
