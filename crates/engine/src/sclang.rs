@@ -6,22 +6,19 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::process::Guarded;
 use crate::report::Error;
 
 pub(crate) const COMPILE: &str = include_str!("sclang/compile.scd");
 
 /// Tells `sclang` to run what it has read so far.
 const RUN: char = '\u{1b}';
-
-/// Kills the process given as `$0` when its input closes, which happens however
-/// this process ends. A hung `sclang` would not notice by itself.
-const WATCHDOG: &str = r#"trap "" HUP INT TERM; read -r _; kill -9 "$0""#;
 
 /// How much posted text to keep from one request.
 const MAX_POSTED: usize = 64 << 10;
@@ -153,7 +150,7 @@ impl Worker {
 
     /// The process ID of `sclang` while it runs.
     pub fn pid(&self) -> Option<u32> {
-        self.process.as_ref().map(|process| process.child.id())
+        self.process.as_ref().map(|process| process.process.id())
     }
 
     /// Evaluates the engine file at `path` and writes its SynthDef to
@@ -207,8 +204,7 @@ fn literal(path: &Path) -> Result<String, Error> {
 
 /// A running `sclang`, killed when dropped.
 struct Process {
-    child: Child,
-    watchdog: Option<Child>,
+    process: Guarded,
     stdin: ChildStdin,
     /// What `sclang` posts, in the pieces it arrives in.
     posted: Receiver<Vec<u8>>,
@@ -223,35 +219,27 @@ impl Process {
                 format!("could not start {}: {reason}", sclang.display()),
             )
         };
-        let mut child = Command::new(sclang)
-            // Without an IDE name, sclang expects a terminal.
-            .args(["-i", "aion"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| fail(e.to_string()))?;
+        let mut process = Guarded::spawn(
+            Command::new(sclang)
+                // Without an IDE name, sclang expects a terminal.
+                .args(["-i", "aion"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .map_err(|e| fail(e.to_string()))?;
+        let child = process.child();
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             unreachable!("both are piped");
         };
         let (sender, posted) = sync_channel(64);
         let mut process = Self {
-            child,
-            watchdog: None,
+            process,
             stdin,
             posted,
             requests: 0,
         };
-        // From here on, returning early kills the child.
-        let watchdog = Command::new("/bin/sh")
-            .args(["-c", WATCHDOG, &process.child.id().to_string()])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| fail(format!("could not start /bin/sh: {e}")))?;
-        process.watchdog = Some(watchdog);
         std::thread::Builder::new()
             .name("aion-sclang".to_owned())
             .spawn(move || forward(stdout, sender))
@@ -343,18 +331,5 @@ fn forward(mut stdout: impl Read, sender: SyncSender<Vec<u8>>) {
         if sender.send(buffer[..count].to_vec()).is_err() {
             return;
         }
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        // The process ID stays taken until `wait`, so the watchdog has to go
-        // first: it must not kill a later process with the same ID.
-        let _ = self.child.kill();
-        if let Some(watchdog) = &mut self.watchdog {
-            let _ = watchdog.kill();
-            let _ = watchdog.wait();
-        }
-        let _ = self.child.wait();
     }
 }

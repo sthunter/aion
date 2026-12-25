@@ -2,12 +2,13 @@
 
 use std::fs::{self, File};
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::osc::{Arg, message};
 use crate::pattern::Params;
+use crate::process::Scratch;
 use crate::wav::{self, FloatWav};
 
 pub const RATE: u32 = 48000;
@@ -53,7 +54,7 @@ pub struct Rendered {
 /// change the result.
 pub fn render(scsynth: &Path, voice: &Voice) -> Result<Rendered, String> {
     let directory =
-        Scratch::new().map_err(|e| format!("could not make a temporary folder: {e}"))?;
+        Scratch::new("render").map_err(|e| format!("could not make a temporary folder: {e}"))?;
     let path = |name: &str| directory.0.join(name);
     fs::write(path("score.osc"), score(voice))
         .map_err(|e| format!("could not write the score: {e}"))?;
@@ -146,7 +147,7 @@ fn run(scsynth: &Path, directory: &Path, length: f64) -> Result<String, String> 
 
 /// The first line that says that something was not played as asked. `scsynth`
 /// carries on after these and exits with success.
-fn problem(posted: &str) -> Option<&str> {
+pub(crate) fn problem(posted: &str) -> Option<&str> {
     const SIGNS: [&str; 4] = [
         "FAILURE IN SERVER",
         "ERROR:",
@@ -159,55 +160,47 @@ fn problem(posted: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// A folder that is deleted when dropped.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> std::io::Result<Self> {
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let count = COUNT.fetch_add(1, Ordering::Relaxed);
-            let name = format!("aion-render-{}-{count}", std::process::id());
-            let path = std::env::temp_dir().join(name);
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
-                // Left behind by a process that had this ID.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn score(voice: &Voice) -> Vec<u8> {
-    let mut start = vec![
-        Arg::Text(voice.engine),
-        Arg::Int(VOICE),
+/// The message that starts `engine` as the node `id` in `group`, playing to the
+/// bus `out`.
+pub(crate) fn start_voice(
+    engine: &str,
+    id: i32,
+    group: i32,
+    out: i32,
+    seed: u32,
+    params: &Params,
+) -> Vec<u8> {
+    let mut args = vec![
+        Arg::Text(engine),
+        Arg::Int(id),
         Arg::Int(0),
-        Arg::Int(GROUP),
+        Arg::Int(group),
+    ];
+    for (name, value) in params {
+        args.extend([Arg::Text(name), Arg::Float(*value as f32)]);
+    }
+    // The last value of a control counts, so no parameter can change these. A
+    // live voice that chose its own bus could go around the safety bus.
+    args.extend([
         Arg::Text("out"),
-        Arg::Int(0),
+        Arg::Int(out),
         Arg::Text("gate"),
         Arg::Int(1),
         Arg::Text("seed"),
-        Arg::Float(voice.seed as f32),
-    ];
-    for (name, value) in voice.params {
-        start.extend([Arg::Text(name), Arg::Float(*value as f32)]);
-    }
+        Arg::Float(seed as f32),
+    ]);
+    message("/s_new", &args)
+}
+
+fn score(voice: &Voice) -> Vec<u8> {
+    let start = start_voice(voice.engine, VOICE, GROUP, 0, voice.seed, voice.params);
     let mut score = [
         bundle(0.0, message("/d_recv", &[Arg::Blob(voice.synthdef)])),
         bundle(
             0.0,
             message("/g_new", &[Arg::Int(GROUP), Arg::Int(0), Arg::Int(0)]),
         ),
-        bundle(0.0, message("/s_new", &start)),
+        bundle(0.0, start),
     ]
     .concat();
     if let Some(time) = voice.release {
@@ -219,50 +212,6 @@ fn score(voice: &Voice) -> Vec<u8> {
     let tree = [Arg::Int(GROUP), Arg::Int(0)];
     score.extend(bundle(voice.length, message("/g_dumpTree", &tree)));
     score
-}
-
-enum Arg<'a> {
-    Int(i32),
-    Float(f32),
-    Text(&'a str),
-    Blob(&'a [u8]),
-}
-
-/// An OSC message.
-fn message(address: &str, args: &[Arg]) -> Vec<u8> {
-    let mut tags = ",".to_owned();
-    let mut data = Vec::new();
-    for arg in args {
-        match arg {
-            Arg::Int(value) => {
-                tags.push('i');
-                data.extend(value.to_be_bytes());
-            }
-            Arg::Float(value) => {
-                tags.push('f');
-                data.extend(value.to_be_bytes());
-            }
-            Arg::Text(value) => {
-                tags.push('s');
-                data.extend(text(value));
-            }
-            Arg::Blob(value) => {
-                tags.push('b');
-                data.extend((value.len() as i32).to_be_bytes());
-                data.extend(padded(value.to_vec()));
-            }
-        }
-    }
-    [text(address), text(&tags), data].concat()
-}
-
-fn text(text: &str) -> Vec<u8> {
-    padded([text.as_bytes(), &[0]].concat())
-}
-
-fn padded(mut bytes: Vec<u8>) -> Vec<u8> {
-    bytes.resize(bytes.len().next_multiple_of(4), 0);
-    bytes
 }
 
 /// One entry of a score: a bundle of one message, after its size.

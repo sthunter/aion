@@ -1,0 +1,325 @@
+//! Playing voices live, in an `scsynth` behind a safety bus.
+//!
+//! A supervisor thread listens to `scsynth` and starts it again if it dies.
+
+pub mod bus;
+mod server;
+
+use std::collections::BTreeMap;
+use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::config::Config;
+use crate::osc::{Message, Value};
+use crate::pattern::Params;
+use crate::render::{problem, start_voice};
+use crate::report::Error;
+use crate::supercollider::Installation;
+use server::{ANSWER, Heard, Server, Settings, answers, describe_failure};
+
+/// Environment variable that mutes the hardware output, unless it is empty or
+/// `0`. Everything else works as usual, the reported levels too.
+pub const SILENT_VAR: &str = "AION_SILENT";
+
+/// The first node ID for voices. The IDs below are for the safety bus.
+const FIRST_VOICE: i32 = 1000;
+
+/// How long to wait before each attempt to start `scsynth` again. A device that
+/// was just unplugged can take a moment to go away.
+const RESTARTS: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// Sent 20 times a second.
+    Levels(Levels),
+    /// Something did not play as asked, such as a voice of an engine that is
+    /// not loaded.
+    Problem(String),
+    /// `scsynth` died, for this reason, and is being started again. All voices
+    /// are gone.
+    Crashed(String),
+    /// `scsynth` runs again, with the same engines.
+    Recovered,
+    /// `scsynth` could not be started again. This is the last event.
+    Failed(Error),
+}
+
+/// What leaves the safety bus, before silent mode mutes it. 1.0 is full scale,
+/// and each pair is left and right.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Levels {
+    /// Falls by 60 dB in 3 seconds. At [`bus::CEILING`], the limiter is at work.
+    pub peak: [f32; 2],
+    /// Since the last report.
+    pub rms: [f32; 2],
+}
+
+impl Levels {
+    fn read(message: &Message) -> Option<Self> {
+        if message.address != bus::LEVELS {
+            return None;
+        }
+        // After the node and reply IDs, a peak and an RMS for each channel.
+        let level = |at: usize| Some(message.args.get(at)?.number()? as f32);
+        Some(Self {
+            peak: [level(2)?, level(4)?],
+            rms: [level(3)?, level(5)?],
+        })
+    }
+}
+
+/// A live `scsynth`. Dropping it stops the sound and the process.
+pub struct Live {
+    link: Arc<Mutex<Option<Link>>>,
+    loads: Sender<Load>,
+    supervisor: Option<JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
+    silent: bool,
+    next_voice: AtomicI32,
+}
+
+/// The way to the `scsynth` that runs now.
+struct Link {
+    socket: UdpSocket,
+    pid: u32,
+    port: u16,
+}
+
+/// An engine to load.
+struct Load {
+    engine: String,
+    synthdef: Vec<u8>,
+    reply: Sender<Result<(), Error>>,
+}
+
+impl Live {
+    /// Starts `scsynth` on the output `audio_device`. It is silent if
+    /// [`SILENT_VAR`] says so. The events have to be received, or they pile up.
+    pub fn start(
+        config: &Config,
+        installation: &Installation,
+    ) -> Result<(Self, Receiver<Event>), Error> {
+        let silent = std::env::var_os(SILENT_VAR).is_some_and(|v| !v.is_empty() && v != "0");
+        let stopping = Arc::new(AtomicBool::new(false));
+        let settings = Settings {
+            scsynth: installation.binaries.scsynth.clone(),
+            device: config.audio_device.clone(),
+            silent,
+            stopping: stopping.clone(),
+        };
+        let server = Server::boot(&settings, &BTreeMap::new())?;
+        let link = Arc::new(Mutex::new(Some(Link::to(&server)?)));
+        let (loads, requested) = channel();
+        let (events, received) = channel();
+        let supervisor = Supervisor {
+            settings,
+            engines: BTreeMap::new(),
+            loads: requested,
+            loading: Vec::new(),
+            events,
+            link: link.clone(),
+        };
+        let supervisor = std::thread::Builder::new()
+            .name("aion-live".to_owned())
+            .spawn(move || supervisor.run(server))
+            .map_err(|e| Error::new("internal", format!("could not start a thread: {e}")))?;
+        let live = Self {
+            link,
+            loads,
+            supervisor: Some(supervisor),
+            stopping,
+            silent,
+            next_voice: AtomicI32::new(FIRST_VOICE),
+        };
+        Ok((live, received))
+    }
+
+    /// Loads a compiled SynthDef, replacing one with the same name. It is loaded
+    /// again whenever `scsynth` has to be restarted.
+    pub fn load(&self, engine: &str, synthdef: &[u8]) -> Result<(), Error> {
+        let (reply, answer) = channel();
+        let load = Load {
+            engine: engine.to_owned(),
+            synthdef: synthdef.to_owned(),
+            reply,
+        };
+        // Either fails if scsynth died or was given up.
+        let answer = self.loads.send(load).ok().and_then(|()| {
+            // It may be restarting.
+            answer.recv_timeout(ANSWER * 2).ok()
+        });
+        answer.unwrap_or_else(|| {
+            Err(Error::new(
+                "engine_not_loaded",
+                format!("scsynth stopped before it had loaded the engine {engine:?}"),
+            ))
+        })
+    }
+
+    /// Starts a voice now and returns its node ID. `None` while `scsynth` is
+    /// being restarted: the voice is left out.
+    pub fn play(&self, engine: &str, params: &Params, seed: u32) -> Option<i32> {
+        let link = lock(&self.link);
+        let link = link.as_ref()?;
+        let id = self.next_voice.fetch_add(1, Ordering::Relaxed);
+        let voice = start_voice(engine, id, bus::VOICE_GROUP, bus::VOICE_BUS, seed, params);
+        link.socket.send(&voice).ok()?;
+        Some(id)
+    }
+
+    /// The process ID of `scsynth`, unless it is being restarted.
+    pub fn pid(&self) -> Option<u32> {
+        lock(&self.link).as_ref().map(|link| link.pid)
+    }
+
+    /// The UDP port of `scsynth`, unless it is being restarted.
+    pub fn port(&self) -> Option<u16> {
+        lock(&self.link).as_ref().map(|link| link.port)
+    }
+
+    /// Whether the hardware output is muted.
+    pub fn is_silent(&self) -> bool {
+        self.silent
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        if let Some(supervisor) = self.supervisor.take() {
+            let _ = supervisor.join();
+        }
+    }
+}
+
+impl Link {
+    fn to(server: &Server) -> Result<Self, Error> {
+        let socket = server
+            .socket()
+            .map_err(|e| Error::new("internal", format!("could not share a socket: {e}")))?;
+        Ok(Self {
+            socket,
+            pid: server.pid(),
+            port: server.port(),
+        })
+    }
+}
+
+/// A panic elsewhere does not make the link unusable.
+fn lock(link: &Mutex<Option<Link>>) -> MutexGuard<'_, Option<Link>> {
+    link.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Supervisor {
+    settings: Settings,
+    /// What to load after a restart: only engines that loaded before, as
+    /// `scsynth` can crash on one that is damaged.
+    engines: BTreeMap<String, Vec<u8>>,
+    loads: Receiver<Load>,
+    /// The engines being loaded, with the number of the request.
+    loading: Vec<(i32, Load)>,
+    events: Sender<Event>,
+    link: Arc<Mutex<Option<Link>>>,
+}
+
+impl Supervisor {
+    fn run(mut self, mut server: Server) {
+        while let Err(reason) = self.serve(&mut server) {
+            *lock(&self.link) = None;
+            drop(server);
+            // Tells whoever waits for these.
+            self.loading.clear();
+            self.tell(Event::Crashed(reason));
+            server = match self.restart() {
+                Ok(server) => server,
+                Err(_) if self.stopping() => return,
+                Err(error) => return self.tell(Event::Failed(error)),
+            };
+            self.tell(Event::Recovered);
+        }
+        *lock(&self.link) = None;
+        if let Err(problem) = server.quit() {
+            self.tell(Event::Problem(problem));
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.settings.stopping.load(Ordering::Relaxed)
+    }
+
+    fn tell(&self, event: Event) {
+        // Nobody has to listen.
+        let _ = self.events.send(event);
+    }
+
+    /// Returns when it is time to stop. The error says how `scsynth` died.
+    fn serve(&mut self, server: &mut Server) -> Result<(), String> {
+        while !self.stopping() {
+            while let Ok(load) = self.loads.try_recv() {
+                match server.load(&load.synthdef) {
+                    Ok(request) => self.loading.push((request, load)),
+                    Err(error) => drop(load.reply.send(Err(error))),
+                }
+            }
+            match server.next()? {
+                Some(Heard::Message(message)) => self.hear(&message),
+                Some(Heard::Posted(line)) => {
+                    if let Some(problem) = problem(&line) {
+                        self.tell(Event::Problem(problem.to_owned()));
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn hear(&mut self, message: &Message) {
+        if let Some(levels) = Levels::read(message) {
+            return self.tell(Event::Levels(levels));
+        }
+        if message.args.first().and_then(Value::text) == Some("/d_load")
+            && let Some(failure) = describe_failure(message)
+            && !self.loading.is_empty()
+        {
+            // They finish in order.
+            let (_, load) = self.loading.remove(0);
+            let message = format!("scsynth could not load {:?}: {failure}", load.engine);
+            let _ = load
+                .reply
+                .send(Err(Error::new("engine_not_loaded", message)));
+        }
+        if let Some(at) = self
+            .loading
+            .iter()
+            .position(|(id, _)| answers(message, *id))
+        {
+            let (_, load) = self.loading.remove(at);
+            self.engines.insert(load.engine, load.synthdef);
+            let _ = load.reply.send(Ok(()));
+        }
+    }
+
+    fn restart(&self) -> Result<Server, Error> {
+        let mut result = Err(Error::new("internal", "scsynth was not restarted"));
+        for wait in RESTARTS {
+            std::thread::sleep(wait);
+            result = Server::boot(&self.settings, &self.engines).and_then(|server| {
+                *lock(&self.link) = Some(Link::to(&server)?);
+                Ok(server)
+            });
+            if result.is_ok() || self.stopping() {
+                break;
+            }
+        }
+        result
+    }
+}
