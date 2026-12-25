@@ -31,6 +31,9 @@ pub const CUT_LIMIT: Duration = Duration::from_millis(50);
 /// The address of the master synth's reports.
 pub const LEVELS: &str = "/aion/levels";
 
+/// The address of its reports of what goes into the limiter.
+pub const LOUDEST: &str = "/aion/loudest";
+
 /// Where a new node goes: first in a group, or after another node.
 const HEAD: i32 = 0;
 const AFTER: i32 = 3;
@@ -122,17 +125,16 @@ pub(super) fn end(cut: u64, id: i32) -> Vec<u8> {
     bundle(after(cut, CUT_LIMIT), &messages)
 }
 
-/// The packet that makes `scsynth` answer when it gets to an OSC time, see
-/// [`marked`].
+/// The packet that makes the master synth put this number into its reports from
+/// an OSC time on.
 pub(super) fn mark(time: u64, number: i32) -> Vec<u8> {
-    // The numbers above 0 are for loading SynthDefs.
-    bundle(time, &[message("/sync", &[Arg::Int(-number)])])
+    let mark = [Arg::Int(MASTER), Arg::Text("mark"), Arg::Int(number)];
+    bundle(time, &[message("/n_set", &mark)])
 }
 
-/// The number of the [`mark`] that was reached, if that is what `heard` says.
-pub(super) fn marked(heard: &Message) -> Option<i32> {
-    let number = heard.args.first().and_then(Value::int)?;
-    (heard.address == "/synced" && number < 0).then_some(-number)
+/// The voice that started, if that is what `heard` says.
+pub(super) fn started(heard: &Message) -> Option<i32> {
+    voice_in(heard, "/n_go")
 }
 
 /// The voice that ended, if that is what `heard` says.

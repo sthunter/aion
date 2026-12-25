@@ -22,7 +22,7 @@ use crate::engines::{self, Compiler};
 use crate::export::{self, CAP_SECONDS};
 use crate::js::{self, NamedSound};
 use crate::live::bus::CEILING;
-use crate::live::{Event, Levels, Live, Preview};
+use crate::live::{Event, Live, Loudest, Preview};
 use crate::master::decibels;
 use crate::osc::{after, between, now};
 use crate::pattern::{Params, Pattern};
@@ -263,9 +263,10 @@ impl Playback {
             stop,
             lines,
             voices: HashMap::new(),
+            started: HashSet::new(),
             releases: Vec::new(),
+            limits: Vec::new(),
             warned: HashSet::new(),
-            loudest: 0.0,
             clipping: Clipping::default(),
         };
         player.tell(Line::Start(Start {
@@ -298,13 +299,16 @@ struct Player<'a> {
     lines: &'a Sender<Line>,
     /// The engines of the voices that have not ended.
     voices: HashMap<i32, Arc<str>>,
+    /// Those of them that `scsynth` said it started.
+    started: HashSet<i32>,
     /// When to set the gates of voices to 0, in OSC time. `scsynth` can only
     /// remember so many of these, so they are sent when their time comes.
     releases: Vec<(u64, i32)>,
-    /// The engines that were reported for ignoring their gate.
+    /// When voices are cut off that nothing else ends, and whether they were
+    /// released before.
+    limits: Vec<(u64, i32, bool)>,
+    /// The engines that were reported for voices that do not end.
     warned: HashSet<Arc<str>>,
-    /// The last peak before the limiter.
-    loudest: f32,
     clipping: Clipping,
 }
 
@@ -315,13 +319,11 @@ struct Player<'a> {
 struct Clipping {
     /// The last one that `scsynth` was told about.
     sent: i32,
-    /// The last one that it got to.
-    reached: i32,
     /// The last one that was printed.
     printed: i32,
     /// The last one that clipped.
     clipped: i32,
-    /// What to report as soon as `reached` is printed.
+    /// What to report as soon as `clipped` is printed.
     held: Option<Line>,
 }
 
@@ -402,6 +404,14 @@ impl Player<'_> {
             let seed = event.synth_seed(hit / count + 1);
             // `None` leaves the hit out while scsynth restarts.
             *last = self.start(time, &event.engine, &event.params(), seed, event.duration);
+            if let Some(voice) = *last
+                && preview == Preview::Stereo
+            {
+                // No later hit ends it, so it could stay until scsynth is full.
+                let limit = seconds(event.duration.unwrap_or(0.0) + CAP_SECONDS);
+                self.limits
+                    .push((after(time, limit), voice, event.duration.is_some()));
+            }
             hit += 1;
             // Notices a request to stop even if there is always a hit to send.
             self.listen(now(), None)?;
@@ -492,7 +502,38 @@ impl Player<'_> {
         Some(voice)
     }
 
-    /// Ends a voice at `time` because another takes its place.
+    /// Cuts off the voices that sounded for too long by OSC time `ahead`.
+    fn enforce_limits(&mut self, ahead: u64) {
+        let is_due = |(time, ..): &mut (u64, i32, bool)| between(ahead, *time).is_zero();
+        let due: Vec<_> = self.limits.extract_if(.., is_due).collect();
+        for (time, voice, released) in due {
+            if !self.started.contains(&voice) {
+                // There was no room for it, which is not up to its engine.
+                self.voices.remove(&voice);
+                continue;
+            }
+            let Some(engine) = self.voices.get(&voice).cloned() else {
+                continue;
+            };
+            self.cut(time, voice);
+            if self.warned.insert(engine.clone()) {
+                let file = format!("{}/{engine}.scd", engines::DIRECTORY);
+                let (since, fix) = if released {
+                    ("release", "")
+                } else {
+                    ("start", ", or set a duration")
+                };
+                let message = format!(
+                    "the engine {engine:?} still sounds {CAP_SECONDS} seconds after its {since}, \
+                     so its voices are cut off then; end them with doneAction: 2 in the \
+                     engine{fix}"
+                );
+                self.warn(Diagnostic::warning(message).in_file(file));
+            }
+        }
+    }
+
+    /// Ends a voice at `time`, whether its engine wants to or not.
     fn cut(&mut self, time: u64, voice: i32) {
         // A release that comes first still counts.
         self.releases
@@ -515,15 +556,18 @@ impl Player<'_> {
                 }
                 !is_due
             });
+            self.enforce_limits(ahead);
             if voice.is_some_and(|voice| !self.voices.contains_key(&voice)) {
                 return Ok(());
             }
-            let releases = self.releases.iter().map(|(time, _)| between(ahead, *time));
+            let releases = self.releases.iter().map(|(time, _)| *time);
+            let limits = self.limits.iter().map(|(time, ..)| *time);
+            let due = releases.chain(limits).map(|time| between(ahead, time));
             let wait = between(now(), until);
             if wait.is_zero() {
                 return Ok(());
             }
-            let wait = releases.fold(wait, Duration::min);
+            let wait = due.fold(wait, Duration::min);
             match self.events.recv_timeout(wait) {
                 Ok(event) => self.hear(event)?,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -535,12 +579,17 @@ impl Player<'_> {
 
     fn hear(&mut self, event: Event) -> Result<(), Halt> {
         match event {
-            Event::Levels(levels) => self.watch(&levels),
+            Event::Levels(_) => {}
+            Event::Loudest(loudest) => self.watch(loudest),
+            Event::Started(voice) => {
+                self.started.insert(voice);
+            }
             Event::Ended(voice) => {
                 self.voices.remove(&voice);
+                self.started.remove(&voice);
                 self.releases.retain(|(_, id)| *id != voice);
+                self.limits.retain(|(_, id, _)| *id != voice);
             }
-            Event::Marked(number) => self.clipping.reached = number,
             Event::Overdue(voice) => {
                 if let Some(engine) = self.voices.get(&voice)
                     && self.warned.insert(engine.clone())
@@ -559,7 +608,9 @@ impl Player<'_> {
             }
             Event::Crashed(reason) => {
                 self.voices.clear();
+                self.started.clear();
                 self.releases.clear();
+                self.limits.clear();
                 self.warn(Diagnostic::warning(format!(
                     "{reason}; starting it again, without sound until then"
                 )));
@@ -571,23 +622,18 @@ impl Player<'_> {
     }
 
     /// Reports clipping.
-    fn watch(&mut self, levels: &Levels) {
-        let [left, right] = levels.unlimited;
-        let loudest = left.max(right);
-        // The meter falls by 1 dB between reports. If it did not, there was
-        // something new to hold it up.
-        let is_new = loudest > self.loudest * 0.95;
-        self.loudest = loudest;
+    fn watch(&mut self, Loudest { peak, mark }: Loudest) {
         let clipping = &mut self.clipping;
-        if is_new && loudest > CEILING && clipping.clipped != clipping.reached {
-            clipping.clipped = clipping.reached;
-            let over_db = decibels(f64::from(loudest / CEILING));
-            let clip = Line::Clip { over_db };
-            if clipping.reached > clipping.printed {
-                clipping.held = Some(clip);
-            } else {
-                self.tell(clip);
-            }
+        if peak <= CEILING || clipping.clipped >= mark {
+            return;
+        }
+        clipping.clipped = mark;
+        let over_db = decibels(f64::from(peak / CEILING));
+        let clip = Line::Clip { over_db };
+        if mark > clipping.printed {
+            clipping.held = Some(clip);
+        } else {
+            self.tell(clip);
         }
     }
 

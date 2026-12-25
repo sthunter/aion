@@ -94,7 +94,9 @@ aion play patterns/first.js --preview stereo
 ```
 
 The default preview, `digitakt`, is what the hardware does: mono, and a new hit
-on a track cuts off the last one there. `stereo` lets hits ring over each other.
+on a track cuts off the last one there. `stereo` lets hits ring over each other,
+each for at most 10 seconds after its release, or after its start if it has no
+`duration`.
 Only play something when the user asks for it, as it makes sound and does not
 end by itself. If it reports clipping, lower `amp`. It warns if an engine keeps
 sounding after its `gate` goes to 0.

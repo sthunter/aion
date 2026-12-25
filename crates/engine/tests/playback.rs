@@ -604,6 +604,88 @@ fn stereo_preview_lets_tails_overlap() {
 }
 
 #[test]
+fn stereo_preview_ends_voices_that_would_never_end() {
+    // Bars of a second. Neither ends by itself, and one ignores its gate too.
+    let library = library(
+        "export default pattern({ bpm: 240 }, [
+            sound('hold', { amp: 0.01 }).play('x...'),
+            sound('deaf', { amp: 0.001 }, { duration: 0.25 }).play('x... .... .... ....'),
+        ])",
+    );
+    let mut session = Session::start(&library, &request(Preview::Stereo));
+    let mut lines = session.wait_for_bar((13, 1));
+    let recorded = session.record(&library);
+    lines.extend(session.finish(Reason::Interrupted));
+
+    // The hits of the last 10 seconds all sound, and no others: 40 and 11, and
+    // up to 2 more while they are cut off.
+    assert!(quietest(&recorded) > 0.408, "{}", quietest(&recorded));
+    assert!(loudest(&recorded) < 0.424, "{}", loudest(&recorded));
+
+    let warnings = warnings(&lines);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for (warning, engine, since) in [
+        (&warnings[0], "hold", "start"),
+        (&warnings[1], "deaf", "release"),
+    ] {
+        let expected = format!(
+            "engines/{engine}.scd: warning: the engine \"{engine}\" still sounds 10 seconds after \
+             its {since}"
+        );
+        assert!(warning.starts_with(&expected), "{warning}");
+    }
+
+    let voices = session.voices();
+    let end = voices.last().unwrap().due;
+    for (engine, releases, count) in [("hold", vec![10.0], 8), ("deaf", vec![0.25, 10.25], 2)] {
+        let old = voices
+            .iter()
+            .filter(|v| v.engine == engine && apart(v.due, end) > 11.0);
+        let old: Vec<_> = old.collect();
+        assert!(old.len() >= count, "{engine}: {}", old.len());
+        for voice in old {
+            let released = session.release_of(voice);
+            assert_eq!(released.len(), releases.len(), "{voice:?}");
+            for (released, expected) in released.iter().zip(&releases) {
+                assert!((apart(voice.due, *released) - expected).abs() < 1e-6);
+            }
+            assert_eq!(session.heard.about("/n_end", voice.id).len(), 1);
+        }
+    }
+}
+
+/// More voices than `scsynth` has room for do not get the wrong engine blamed.
+#[test]
+fn a_voice_that_there_is_no_room_for_is_not_said_to_go_on() {
+    // 267 voices a second that stay, so `scsynth` is full after 2 seconds.
+    let library = library(
+        "const hold = sound('hold', { amp: 0.0001 })
+        const blip = sound('blip', { amp: 0.0001, length: 0.02 })
+        export default pattern({ bpm: 1000 }, [
+            blip.play('x...'),
+            hold.play('x'), hold.play('x'), hold.play('x'), hold.play('x'),
+        ])",
+    );
+    let mut session = Session::start(&library, &request(Preview::Stereo));
+    // 13 seconds.
+    let mut lines = session.wait_for_bar((55, 1));
+    lines.extend(session.finish(Reason::Interrupted));
+    let warnings = warnings(&lines);
+    let (full, others): (Vec<_>, Vec<_>) = warnings
+        .iter()
+        .partition(|warning| warning.contains("too many nodes"));
+    assert!(!full.is_empty());
+    assert_eq!(others.len(), 1, "{others:?}");
+    assert!(others[0].contains("\"hold\""), "{others:?}");
+    // There is room again once the first ones were cut off.
+    let voices = session.voices();
+    let blips = voices.iter().filter(|v| v.engine == "blip");
+    let late = blips.filter(|v| apart(voices[0].due, v.due) > 10.2);
+    let played = late.filter(|v| !session.heard.about("/n_go", v.id).is_empty());
+    assert!(played.count() > 0);
+}
+
+#[test]
 fn the_preview_sets_the_output_to_mono_or_stereo() {
     for (preview, mono) in [(Preview::Digitakt, 1), (Preview::Stereo, 0)] {
         let library = library("export const one = sound('blip')");
@@ -745,11 +827,13 @@ fn only_a_vary_sound_gets_a_new_seed_each_cycle() {
 
 #[test]
 fn clipping_is_reported_once_in_each_bar_that_has_it() {
-    // The bars are a second long. Only the first one is too loud.
+    // Only the first bar is too loud, from its start. The meter reports every
+    // 50 ms and a cycle takes 626 ms, so that bar starts at another moment
+    // between two reports each time.
     let library = library(
-        "const loud = sound('blip', { amp: 0.89125 * 2, length: 0.05 }, {})
-        const fine = sound('blip', { amp: 0.8, length: 0.05 })
-        export default pattern({ bpm: 240, bars: 2 }, [
+        "const loud = sound('blip', { amp: 0.89125 * 2, length: 0.02 })
+        const fine = sound('blip', { amp: 0.8, length: 0.02 })
+        export default pattern({ bpm: 480 / 0.626, bars: 2 }, [
             loud.play('x.x. .... .... .... .... .... .... ....'),
             fine.play('.... .... x... .... x... .... x... ....'),
         ])",
@@ -760,20 +844,25 @@ fn clipping_is_reported_once_in_each_bar_that_has_it() {
     )
     .unwrap();
     let mut session = Session::start(&library, &request(Preview::Digitakt));
-    let mut lines = session.wait_for_bar((3, 1));
+    let mut lines = session.wait_for_bar((21, 1));
     lines.extend(session.finish(Reason::Interrupted));
     let mut bars = Vec::new();
+    let mut highest = 0.0f64;
     for line in &lines {
         match line {
             Line::Bar { cycle, bar } => bars.push((*cycle, *bar, 0)),
             Line::Clip { over_db } => {
-                assert!((over_db - 6.02).abs() < 0.2, "{over_db}");
+                // The first report can come before the loudest moment.
+                assert!((0.0..6.2).contains(over_db), "{over_db}");
+                highest = highest.max(*over_db);
                 bars.last_mut().expect("a bar comes first").2 += 1;
             }
             line => panic!("{line:?}"),
         }
     }
-    assert_eq!(bars[..4], [(1, 1, 1), (1, 2, 0), (2, 1, 1), (2, 2, 0)]);
+    let cycles = (1..=20).flat_map(|cycle| [(cycle, 1, 1), (cycle, 2, 0)]);
+    assert_eq!(bars[..40], cycles.collect::<Vec<_>>());
+    assert!((highest - 6.02).abs() < 0.1, "{highest}");
 }
 
 #[test]

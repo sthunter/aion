@@ -318,6 +318,44 @@ fn it_ends_when_nobody_reads_its_output() {
 }
 
 #[test]
+fn wrong_usage_is_a_line_too() {
+    let library = library(PATTERN);
+    let run = |args: &[&str]| -> (Option<i32>, Value) {
+        let output = command(&library, args).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        (output.status.code(), serde_json::from_str(&text).unwrap())
+    };
+    for (args, problem) in [
+        (&["play", "--json"][..], "<FILE>"),
+        (&["--json", "play"], "<FILE>"),
+        (&["play", "main.js", "--preview", "foo", "--json"], "'foo'"),
+        (&["play", "main.js", "--loud", "--json"], "'--loud'"),
+    ] {
+        let (code, line) = run(args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert_eq!(line["type"], "error", "{line}");
+        assert_eq!(line["code"], "usage", "{line}");
+        assert_eq!(line["diagnostics"], json!([]), "{line}");
+        assert!(
+            line["message"].as_str().unwrap().contains(problem),
+            "{line}"
+        );
+    }
+    let (code, line) = run(&["play", "--help", "--json"]);
+    assert_eq!((code, &line["type"]), (Some(0), &json!("help")));
+
+    // Other commands keep their envelope, whatever their arguments are called.
+    for args in [&["export", "--json"][..], &["check", "play", "--json"]] {
+        let (code, line) = run(args);
+        assert_eq!(code, Some(2), "{args:?}");
+        assert_eq!(line["ok"], false, "{line}");
+        assert_eq!(line["error"]["code"], "usage", "{line}");
+        assert_eq!(line["type"], Value::Null, "{line}");
+    }
+}
+
+#[test]
 fn errors_are_lines_too() {
     let library = library(r#"export const wild = sound("tone", { freq: 1 })"#);
     let run = |args: &[&str]| {

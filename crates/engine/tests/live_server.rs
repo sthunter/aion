@@ -323,7 +323,7 @@ fn expect<T>(events: &Receiver<Event>, mut pick: impl FnMut(&Event) -> Option<T>
         if let Some(found) = pick(&event) {
             return found;
         }
-        if !matches!(event, Event::Levels(_)) {
+        if !matches!(event, Event::Levels(_) | Event::Loudest(_)) {
             seen.push(event);
         }
     }
@@ -333,16 +333,9 @@ fn expect<T>(events: &Receiver<Event>, mut pick: impl FnMut(&Event) -> Option<T>
 #[track_caller]
 fn expect_tone(events: &Receiver<Event>) {
     expect(events, |event| match event {
-        Event::Levels(Levels {
-            peak,
-            rms,
-            unlimited,
-        }) => {
+        Event::Levels(Levels { peak, rms }) => {
             let near = |x: f32, level: f32| (x - level).abs() < 0.01;
-            let both = [peak, unlimited]
-                .iter()
-                .all(|pair| pair.iter().all(|x| near(*x, 0.3)))
-                && rms.iter().all(|x| near(*x, 0.212));
+            let both = peak.iter().all(|x| near(*x, 0.3)) && rms.iter().all(|x| near(*x, 0.212));
             both.then_some(())
         }
         _ => None,
@@ -381,14 +374,19 @@ fn expect_voices(live: &Live, left: i32) {
     }
 }
 
-/// Stops the server. It must have had nothing to report but levels and the ends
-/// of voices.
+/// Stops the server. It must have had nothing to report but levels and the
+/// starts and ends of voices.
 #[track_caller]
 fn assert_no_problems(live: Live, events: &Receiver<Event>) {
     drop(live);
     let rest: Vec<_> = events
         .iter()
-        .filter(|event| !matches!(event, Event::Levels(_) | Event::Ended(_)))
+        .filter(|event| {
+            !matches!(
+                event,
+                Event::Levels(_) | Event::Loudest(_) | Event::Started(_) | Event::Ended(_)
+            )
+        })
         .collect();
     assert_eq!(rest, []);
 }
@@ -524,7 +522,7 @@ fn a_voice_that_cannot_play_is_reported() {
         let about_synthdef =
             matches!(&event, Event::Problem(problem) if problem.contains("SynthDef"));
         assert!(
-            about_synthdef || matches!(event, Event::Levels(_)),
+            about_synthdef || matches!(event, Event::Levels(_) | Event::Loudest(_)),
             "{event:?}"
         );
     }

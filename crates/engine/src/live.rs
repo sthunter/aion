@@ -49,14 +49,16 @@ pub enum Preview {
 pub enum Event {
     /// Sent 20 times a second.
     Levels(Levels),
-    /// The voice with this node ID is gone, however it ended.
+    /// The voice with this node ID started. One that `scsynth` has no room for
+    /// never does.
+    Started(i32),
+    /// This voice is gone, however it ended.
     Ended(i32),
     /// This voice was cut off, but it was still there [`bus::CUT_LIMIT`] later
     /// and had to be freed.
     Overdue(i32),
-    /// `scsynth` got to the mark with this number. It works ahead of what is
-    /// heard, by as much as the audio device needs, and so do the other events.
-    Marked(i32),
+    /// Sent 20 times a second, and at each change of the mark.
+    Loudest(Loudest),
     /// Something did not play as asked, such as a voice of an engine that is
     /// not loaded.
     Problem(String),
@@ -77,9 +79,33 @@ pub struct Levels {
     pub peak: [f32; 2],
     /// Since the last report.
     pub rms: [f32; 2],
-    /// Like `peak`, but before the limiter. Above [`bus::CEILING`], it says how
-    /// far the limiter has to turn the sound down.
-    pub unlimited: [f32; 2],
+}
+
+/// What went into the limiter since the last report.
+///
+/// `scsynth` works ahead of what is heard, by as much as the audio device
+/// needs, so this comes early. The mark tells what it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Loudest {
+    /// The highest peak of both channels. Above [`bus::CEILING`], it says how
+    /// far the limiter had to turn the sound down.
+    pub peak: f32,
+    /// The number given to [`Live::mark_at`], or 0 before the first one.
+    pub mark: i32,
+}
+
+impl Loudest {
+    fn read(message: &Message) -> Option<Self> {
+        if message.address != bus::LOUDEST {
+            return None;
+        }
+        // After the node and reply IDs.
+        let value = |at: usize| Some(message.args.get(at)?.number()? as f32);
+        Some(Self {
+            peak: value(2)?.max(value(3)?),
+            mark: value(4)? as i32,
+        })
+    }
 }
 
 impl Levels {
@@ -87,13 +113,11 @@ impl Levels {
         if message.address != bus::LEVELS {
             return None;
         }
-        // After the node and reply IDs, a peak and an RMS for each channel. Two
-        // of the channels are what goes into the limiter.
+        // After the node and reply IDs, a peak and an RMS for each channel.
         let level = |at: usize| Some(message.args.get(at)?.number()? as f32);
         Some(Self {
             peak: [level(2)?, level(4)?],
             rms: [level(3)?, level(5)?],
-            unlimited: [level(6)?, level(8)?],
         })
     }
 }
@@ -219,8 +243,8 @@ impl Live {
         self.send(&bus::end(time, voice));
     }
 
-    /// Asks for an [`Event::Marked`] at an OSC time, with a number above 0. It
-    /// tells which of the events belong to what plays from then on.
+    /// Sets the mark at an OSC time, which tells what the reports of
+    /// [`Loudest`] belong to. Numbers up to 2^24 are exact.
     pub fn mark_at(&self, time: u64, number: i32) {
         self.send(&bus::mark(time, number));
     }
@@ -349,11 +373,14 @@ impl Supervisor {
         if let Some(levels) = Levels::read(message) {
             return self.tell(Event::Levels(levels));
         }
+        if let Some(voice) = bus::started(message) {
+            return self.tell(Event::Started(voice));
+        }
         if let Some(voice) = bus::ended(message) {
             return self.tell(Event::Ended(voice));
         }
-        if let Some(number) = bus::marked(message) {
-            return self.tell(Event::Marked(number));
+        if let Some(loudest) = Loudest::read(message) {
+            return self.tell(Event::Loudest(loudest));
         }
         if let Some(voice) = bus::overdue(message) {
             return self.tell(Event::Overdue(voice));

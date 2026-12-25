@@ -6,7 +6,8 @@
 (
 SynthDef('aion-master', {
 	var ceiling = \ceiling.ir(0);
-	var loud;
+	var mark = \mark.kr(0);
+	var loud, report;
 	var sig = In.ar(\in.ir(0), 2);
 
 	// 1. Replace NaN and infinity with silence. This has to come first, as the
@@ -31,11 +32,20 @@ SynthDef('aion-master', {
 	loud = sig;
 	sig = Limiter.ar(sig, ceiling, 0.01).clip2(ceiling);
 
-	// 6. Report the peak and RMS of each channel, 20 times a second, after the
-	//    limiter and then before it. A peak falls by 60 dB in 3 seconds.
-	SendPeakRMS.kr(sig ++ loud, 20, 3, '/aion/levels');
+	// 6. Report the peak and RMS of each channel, 20 times a second. A peak
+	//    falls by 60 dB in 3 seconds.
+	SendPeakRMS.kr(sig, 20, 3, '/aion/levels');
 
-	// 7. The hardware output, all zeros in silent mode.
+	// 7. Report the highest peaks before the limiter since the last report, 20
+	//    times a second and whenever Aion changes the mark, together with the
+	//    mark that they belong to. Peak counts the block in which it is reset,
+	//    so the sound and the mark are one block late: that block is then the
+	//    last one before the change.
+	report = Impulse.kr(20) + Changed.kr(mark);
+	loud = Peak.kr(DelayN.ar(loud, 0.01, ControlDur.ir), report);
+	SendReply.kr(report, '/aion/loudest', loud ++ Delay1.kr(mark));
+
+	// 8. The hardware output, all zeros in silent mode.
 	Out.ar(0, sig * (1 - \silent.ir(1)));
 })
 )

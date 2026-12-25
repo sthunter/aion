@@ -120,6 +120,12 @@ fn main() -> ExitCode {
         .skip(1)
         .take_while(|a| *a != "--")
         .any(|a| a == "--json");
+    // The only option before a command is --json, which takes no value.
+    let is_play = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.as_encoded_bytes().starts_with(b"-"))
+        .is_some_and(|command| command == "play");
 
     match Cli::try_parse_from(args) {
         Ok(cli) => match cli.command {
@@ -160,7 +166,10 @@ fn main() -> ExitCode {
             ),
         },
         Err(e) if e.kind() == ErrorKind::DisplayHelp => {
-            if wants_json {
+            if wants_json && is_play {
+                let help = serde_json::json!({"type": "help", "help": e.to_string()});
+                print(&help.to_string())
+            } else if wants_json {
                 success("help", e.to_string())
             } else {
                 print(e.to_string().trim_end())
@@ -176,7 +185,11 @@ fn main() -> ExitCode {
         Err(e) => {
             if wants_json {
                 let error = Error::new("usage", e.to_string().trim_end());
-                let _ = print(&Envelope::<()>::failure(error).to_json());
+                if is_play {
+                    print_line(true, &error.into());
+                } else {
+                    let _ = print(&Envelope::<()>::failure(error).to_json());
+                }
             } else {
                 let _ = e.print();
             }
