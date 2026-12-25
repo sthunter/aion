@@ -112,6 +112,13 @@
     return steps;
   };
 
+  // Rust finds the line of the call in this.
+  const { Error } = globalThis;
+  const callStack = () => {
+    const { stack } = new Error();
+    return typeof stack === "string" ? stack : "";
+  };
+
   // Lets Rust copy a sound once, however often it is used.
   let soundCount = 0;
 
@@ -135,7 +142,15 @@
       throw new TypeError(`sound(): vary must be true or false, got ${show(vary)}`);
     }
 
-    const data = { id: soundCount++, engine, params: entries, duration, seed, vary };
+    const data = {
+      id: soundCount++,
+      engine,
+      params: entries,
+      duration,
+      seed,
+      vary,
+      stack: callStack(),
+    };
     const play = (written) => {
       let steps;
       if (typeof written === "string") steps = readStepString(written);
@@ -144,7 +159,7 @@
         throw new TypeError(`play(): steps must be a string or an array, got ${show(written)}`);
       }
       if (steps.length === 0) throw new RangeError("play(): there are no steps");
-      return make("track", { sound: data, steps });
+      return make("track", { sound: data, steps, stack: callStack() });
     };
     return make("sound", data, { play });
   };

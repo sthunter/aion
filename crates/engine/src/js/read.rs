@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use rquickjs::{Array, Error, FromJs, Object, Result};
 
+use super::locate::{self, Sources};
 use super::{Batch, Evaluation, NamedSound, Timer};
-use crate::pattern::{Params, Pattern, Sound, Structure, Track};
+use crate::pattern::{Origin, Params, Pattern, Sound, Structure, Track};
 
 /// Roughly what an item takes besides its text.
 const ITEM_BYTES: usize = 100;
@@ -19,15 +20,17 @@ pub(super) struct Reader<'a> {
     /// How many more bytes may be copied.
     remaining: Cell<usize>,
     timer: &'a Timer,
+    sources: &'a Sources,
     /// The sounds copied so far, by the id that `api.js` gave them.
     sounds: RefCell<HashMap<u32, Sound>>,
 }
 
 impl<'a> Reader<'a> {
-    pub fn new(memory: usize, timer: &'a Timer) -> Self {
+    pub fn new(memory: usize, timer: &'a Timer, sources: &'a Sources) -> Self {
         Self {
             remaining: Cell::new(memory),
             timer,
+            sources,
             sounds: RefCell::default(),
         }
     }
@@ -45,6 +48,7 @@ impl<'a> Reader<'a> {
                 .get::<_, Option<Object>>("pattern")?
                 .map(|pattern| self.pattern(&pattern))
                 .transpose()?,
+            sources: self.sources.clone(),
         })
     }
 
@@ -97,6 +101,7 @@ impl<'a> Reader<'a> {
             duration: sound.get("duration")?,
             seed: seed(sound)?,
             vary: sound.get("vary")?,
+            origin: self.origin(sound)?,
         };
         self.sounds.borrow_mut().insert(id, read.clone());
         Ok(read)
@@ -116,8 +121,23 @@ impl<'a> Reader<'a> {
                         step.map(|params| self.params(params).map(Arc::new))
                             .transpose()
                     })?,
+                    origin: self.origin(&track)?,
                 })
             })?,
+        }))
+    }
+
+    /// Where the library called the function that made `object`.
+    fn origin(&self, object: &Object) -> Result<Option<Origin>> {
+        let stack: String = object.get("stack")?;
+        let Some(frame) = locate::innermost_frame(&stack, self.sources) else {
+            return Ok(None);
+        };
+        self.count(frame.file.len())?;
+        Ok(frame.line.map(|line| Origin {
+            file: Arc::from(frame.file),
+            line,
+            column: frame.column,
         }))
     }
 
