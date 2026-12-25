@@ -9,6 +9,8 @@ mod source;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +78,9 @@ pub enum Warp {
 /// By parameter name.
 pub type Specs = BTreeMap<String, ParamSpec>;
 
+/// The specs of an engine, and its SynthDef.
+type Compiled = (Specs, Vec<u8>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -92,6 +97,9 @@ pub struct Engine {
     pub status: Status,
     /// Matches the source file, so `None` if that does not compile.
     pub specs: Option<Specs>,
+    /// The compiled SynthDef that belongs to the specs. The file in the cache
+    /// may be from another version by now, if another process replaced it.
+    pub synthdef: Option<Vec<u8>>,
 }
 
 /// The state of every engine, sorted by name.
@@ -121,6 +129,11 @@ impl Compiler {
         }
     }
 
+    /// Setting `stop` makes a build fail soon, also one that runs.
+    pub(crate) fn stop_with(&mut self, stop: Arc<AtomicBool>) {
+        self.worker.stop_with(stop);
+    }
+
     /// The process ID of `sclang` while it runs.
     pub fn sclang_pid(&self) -> Option<u32> {
         self.worker.pid()
@@ -131,9 +144,24 @@ impl Compiler {
     pub fn build(&mut self) -> Result<Build, Error> {
         let mut build = Build::default();
         let files = engine_files(&self.root)?;
-        if files.is_empty() {
-            return Ok(build);
+        for file in files {
+            let (engine, diagnostics) = self.build_file(&file)?;
+            build.engines.extend(engine);
+            build.diagnostics.extend(diagnostics);
         }
+        Ok(build)
+    }
+
+    /// Like [`Compiler::build`] for one engine, given from the library root.
+    /// There is no engine if the file cannot have one because of its name.
+    pub(crate) fn build_file(
+        &mut self,
+        file: &Path,
+    ) -> Result<(Option<Engine>, Vec<Diagnostic>), Error> {
+        let name = match engine_name(file) {
+            Ok(name) => name,
+            Err(diagnostic) => return Ok((None, vec![diagnostic])),
+        };
         let root = self.root.canonicalize().map_err(|e| {
             Error::new(
                 "library_unreadable",
@@ -141,28 +169,19 @@ impl Compiler {
             )
         })?;
         let cache = Cache::open(&root)?;
-        for file in files {
-            let name = match engine_name(&file) {
-                Ok(name) => name,
-                Err(diagnostic) => {
-                    build.diagnostics.push(diagnostic);
-                    continue;
-                }
-            };
-            let (status, specs) = match self.compile(&root, &file, &name, &cache)? {
-                Ok((status, specs)) => (status, Some(specs)),
-                Err(diagnostics) => {
-                    build.diagnostics.extend(diagnostics);
-                    (Status::Failed, None)
-                }
-            };
-            build.engines.push(Engine {
-                name,
-                status,
-                specs,
-            });
-        }
-        Ok(build)
+        let engine = |status, specs, synthdef| Engine {
+            name: name.clone(),
+            status,
+            specs,
+            synthdef,
+        };
+        Ok(match self.compile(&root, file, &name, &cache)? {
+            Ok((status, (specs, synthdef))) => (
+                Some(engine(status, Some(specs), Some(synthdef))),
+                Vec::new(),
+            ),
+            Err(diagnostics) => (Some(engine(Status::Failed, None, None)), diagnostics),
+        })
     }
 
     /// `file` is relative to `root`, which must be absolute because `sclang`
@@ -173,7 +192,7 @@ impl Compiler {
         file: &Path,
         name: &str,
         cache: &Cache,
-    ) -> Result<Result<(Status, Specs), Vec<Diagnostic>>, Error> {
+    ) -> Result<Result<(Status, Compiled), Vec<Diagnostic>>, Error> {
         let path = root.join(file);
         let problem = |message: String| vec![Diagnostic::error(message).in_file(file)];
         let mut source = match std::fs::read(&path) {
@@ -188,16 +207,17 @@ impl Compiler {
                 self.sclang_version.as_bytes(),
                 &source,
             ]);
-            if let Some(specs) = cache.load(name, &key)? {
-                return Ok(Ok((Status::Unchanged, specs)));
+            if let Some(compiled) = cache.load(name, &key)? {
+                return Ok(Ok((Status::Unchanged, compiled)));
             }
 
             let def = cache.temporary(name, "scsyndef")?;
             let answer = self.worker.compile(&path, def.path())?;
 
             // `sclang` read the file by itself, so make sure that it got this
-            // version.
+            // version. But another one could take as long again.
             match std::fs::read(&path) {
+                _ if matches!(answer, Err(Lost::TimedOut)) => {}
                 Ok(now) if now == source => {}
                 Ok(now) => {
                     source = now;
@@ -216,11 +236,14 @@ impl Compiler {
                     "sclang quit while compiling this file; look for code that exits or crashes it"
                         .to_owned(),
                 )),
+                Err(Lost::Stopped) => {
+                    return Err(Error::new("internal", format!("stopped compiling {name}")));
+                }
             };
             return match specs {
                 Ok(specs) => {
-                    cache.store(name, &key, def, &specs)?;
-                    Ok(Ok((Status::Compiled, specs)))
+                    let synthdef = cache.store(name, &key, def, &specs)?;
+                    Ok(Ok((Status::Compiled, (specs, synthdef))))
                 }
                 Err(diagnostics) => Ok(Err(diagnostics)),
             };
@@ -238,7 +261,7 @@ pub(crate) fn synthdef_path(root: &Path, engine: &str) -> PathBuf {
 }
 
 /// The path of each engine from the library root, sorted.
-fn engine_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
+pub(crate) fn engine_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
     let directory = root.join(DIRECTORY);
     let unreadable = |e: std::io::Error| {
         Error::new(

@@ -5,12 +5,15 @@
 //! so how promptly this program runs does not matter to the beat. All times
 //! come from the start of the pattern, never from the previous hit, so nothing
 //! adds up over time.
+//!
+//! Meanwhile, another thread loads what is saved, see [`crate::reload`]. A new
+//! pattern starts on a bar line, and is counted from there.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -18,14 +21,15 @@ use serde::Serialize;
 use crate::check::{self, InspectedPattern, InspectedSound};
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
-use crate::engines::{self, Compiler};
-use crate::export::{self, CAP_SECONDS};
-use crate::js::{self, NamedSound};
+use crate::engines::{self, Compiler, Engine};
+use crate::export::CAP_SECONDS;
+use crate::js::NamedSound;
 use crate::live::bus::CEILING;
 use crate::live::{Event, Live, Loudest, Preview};
 use crate::master::decibels;
-use crate::osc::{after, between, now};
-use crate::pattern::{Params, Pattern};
+use crate::osc::{NOW, after, between, now};
+use crate::pattern::{Difference, Params, Pattern, Structure};
+use crate::reload::{self, Program, Reloader, Source, Update, Version, Watched};
 use crate::report::Error;
 use crate::sclang::Limits;
 use crate::supercollider::{self, Installation, SearchEnv};
@@ -39,6 +43,9 @@ pub const BATCH_LIMIT: Duration = Duration::from_secs(3);
 /// How long the last sound takes from the voice to the speakers: the delay of
 /// the safety bus and the buffers of the audio device.
 const TAIL: Duration = Duration::from_millis(100);
+
+/// How long a loaded update can wait until it is noticed.
+const TICK: Duration = Duration::from_millis(10);
 
 /// The longest `duration` that is told apart from forever: about 30 years.
 const MAX_SECONDS: f64 = 1e9;
@@ -62,7 +69,11 @@ pub enum Line {
         /// How far the peak was above what is allowed.
         over_db: f64,
     },
+    /// What was saved is loaded. A save that changes an engine and something
+    /// else gives two of these.
+    Reload(Reload),
     Warning(Diagnostic),
+    /// Playing goes on if this is about a save, and ends otherwise.
     Error {
         code: &'static str,
         message: String,
@@ -86,6 +97,30 @@ pub struct Start {
     pub pattern: Option<InspectedPattern>,
     /// The names of the sounds to play once.
     pub sounds: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Reload {
+    pub change: Change,
+    /// The engines that changed, if this is [`Change::Engine`].
+    pub engines: Vec<String>,
+    /// The new pattern, if that is what changed.
+    pub pattern: Option<InspectedPattern>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Change {
+    /// Only parameters of sounds changed. They apply at once.
+    Parameter,
+    /// The pattern changed in another way. The new one starts at the next bar,
+    /// which is bar 1 of cycle 1. With sounds, they changed in another way.
+    Structural,
+    /// Engines changed. They apply from the next hit.
+    Engine,
+    /// What plays is what the files say. For a pattern, this is only reported
+    /// after an error, or if a change was undone before it started.
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -114,30 +149,25 @@ impl From<Error> for Line {
 pub struct Request<'a> {
     /// From the library root.
     pub file: &'a Path,
-    /// A sound or batch to play once, instead of the pattern.
+    /// A sound or batch to play now and after each save, instead of the
+    /// pattern.
     pub sound: Option<&'a str>,
+    /// End after playing `sound` once.
+    pub once: bool,
     pub preview: Preview,
     /// Overrides `audio_device`.
     pub device: Option<&'a str>,
 }
 
 /// Everything that is needed to play, checked and compiled.
-#[derive(Debug)]
 pub struct Playback {
     file: String,
     config: Config,
     installation: Installation,
     preview: Preview,
-    /// The compiled engines, by name.
-    synthdefs: BTreeMap<String, Vec<u8>>,
-    program: Program,
-}
-
-#[derive(Debug)]
-enum Program {
-    Loop(Pattern),
-    /// The sounds, and whether they are a batch.
-    Once(Vec<NamedSound>, bool),
+    version: Version,
+    /// `None` to play sounds only once.
+    reloader: Option<Reloader>,
 }
 
 /// Gets ready to play without opening the audio device. The diagnostics are
@@ -147,85 +177,59 @@ pub fn prepare(
     env: &SearchEnv,
     request: &Request,
 ) -> Result<(Playback, Vec<Diagnostic>), Error> {
+    let source = Source {
+        root: root.to_owned(),
+        file: request.file.to_owned(),
+        sound: request.sound.map(str::to_owned),
+    };
+    let watched = Watched::look(root);
     let mut config = Config::load(root)?;
     if let Some(device) = request.device {
         config.audio_device = Some(device.to_owned());
     }
-    let evaluation = js::evaluate(root, request.file)?;
-    let file = request.file.display().to_string();
-    let program = match (request.sound, &evaluation.pattern) {
-        (Some(name), _) => {
-            let sounds = export::select(&evaluation, request.file, Some(name))?;
-            let is_batch = evaluation.batches.iter().any(|batch| batch.name == name);
-            Program::Once(sounds.into_iter().cloned().collect(), is_batch)
-        }
-        (None, Some(pattern)) => Program::Loop(pattern.clone()),
-        (None, None) => {
-            let message = format!(
-                "{file} has no pattern; add one with export default pattern(...), or name one of \
-                 its sounds with --sound"
-            );
-            return Err(Error::new("no_pattern", message));
-        }
-    };
-
+    let (result, scripts) = source.evaluate(&AtomicBool::new(false));
+    let (evaluation, program) = result?;
     let (installation, warnings) = supercollider::locate(&config, env)?;
-    // Problems in engines matter only if something here uses them.
-    let build = Compiler::new(root, &installation, Limits::default()).build()?;
-    let (problems, engines) = match &program {
-        Program::Loop(pattern) => {
-            let tracks = &pattern.structure.tracks;
-            let engines: Vec<_> = tracks.iter().map(|t| t.sound.engine.clone()).collect();
-            (check::check_pattern(&file, &evaluation, &build), engines)
-        }
-        Program::Once(sounds, _) => {
-            let engines: Vec<_> = sounds.iter().map(|s| s.sound.engine.clone()).collect();
-            let check = |named| check::check_sound(&file, &evaluation, &build, named);
-            (sounds.iter().flat_map(check).collect(), engines)
-        }
-    };
-    let causes = check::broken_engines(&build, &engines);
-    let problems: Vec<_> = problems.into_iter().chain(causes).collect();
-    if !problems.is_empty() {
-        let plural = if problems.len() == 1 { "" } else { "s" };
-        let message = format!("could not play {file}: {} problem{plural}", problems.len());
-        let mut error = Error::new("play_failed", message);
-        error.diagnostics = problems;
-        return Err(error);
-    }
+    let mut compiler = Compiler::new(root, &installation, Limits::default());
+    let build = compiler.build()?;
+    let version = source.check(&evaluation, program, &build)?;
 
-    let mut synthdefs = BTreeMap::new();
-    for engine in engines {
-        if !synthdefs.contains_key(&*engine) {
-            let path = engines::synthdef_path(root, &engine);
-            let synthdef = std::fs::read(&path).map_err(|e| {
-                let message = format!("could not read {}: {e}", path.display());
-                Error::new("play_failed", message)
-            })?;
-            synthdefs.insert(engine.to_string(), synthdef);
-        }
-    }
+    let file = source.label();
+    let is_once = request.once && request.sound.is_some();
+    let reloader = (!is_once).then(|| {
+        Reloader::new(
+            source,
+            config.clone(),
+            request.device.is_some(),
+            compiler,
+            build,
+            (evaluation, &version),
+            watched.with_scripts(scripts),
+        )
+    });
     let playback = Playback {
         file,
         config,
         installation,
         preview: request.preview,
-        synthdefs,
-        program,
+        version,
+        reloader,
     };
     Ok((playback, warnings))
 }
 
 impl Playback {
-    /// Plays until the sounds are over, or until something sets `stop`. When
-    /// this returns, `scsynth` is gone and `stop` is set.
+    /// Plays until something sets `stop`, or until the sounds are over if they
+    /// play only once. When this returns, `scsynth` is gone and `stop` is set.
     ///
     /// `lines` receives what happens as it happens. Whoever prints it should do
     /// so on another thread, as a slow reader would hold up the beat here.
-    pub fn run(self, stop: Arc<AtomicBool>, lines: &Sender<Line>) -> Reason {
-        let reason = match self.play(&stop, lines) {
+    pub fn run(mut self, stop: Arc<AtomicBool>, lines: &Sender<Line>) -> Reason {
+        let reloader = self.reloader.take();
+        let reason = match self.play(&stop, lines, reloader) {
             Ok(()) => Reason::Finished,
-            Err(Halt::Interrupted) => Reason::Interrupted,
+            // Nothing passes on that there is an update.
+            Err(Halt::Interrupted | Halt::Updated) => Reason::Interrupted,
             Err(Halt::Failed(error)) => {
                 let _ = lines.send(error.into());
                 Reason::Failed
@@ -236,7 +240,12 @@ impl Playback {
         reason
     }
 
-    fn play(&self, stop: &Arc<AtomicBool>, lines: &Sender<Line>) -> Result<(), Halt> {
+    fn play(
+        &self,
+        stop: &Arc<AtomicBool>,
+        lines: &Sender<Line>,
+        reloader: Option<Reloader>,
+    ) -> Result<(), Halt> {
         // Being stopped looks like a failure to these.
         let halt = |error| {
             if stop.load(Ordering::Relaxed) {
@@ -247,19 +256,30 @@ impl Playback {
         };
         let live = Live::start(&self.config, &self.installation, self.preview, stop.clone());
         let (live, events) = live.map_err(halt)?;
-        for (engine, synthdef) in &self.synthdefs {
-            live.load(engine, synthdef).map_err(halt)?;
+        for (name, engine) in &self.version.engines {
+            if let Some(synthdef) = &engine.synthdef {
+                live.load(name, synthdef).map_err(halt)?;
+            }
         }
-        let (pattern, sounds) = match &self.program {
+        let (pattern, sounds) = match &self.version.program {
             Program::Loop(pattern) => (Some(check::inspect_pattern(&pattern.structure)), None),
-            Program::Once(sounds, _) => {
+            Program::Sounds(sounds, _) => {
                 let names = sounds.iter().map(|sound| sound.name.clone());
                 (None, Some(names.collect()))
             }
         };
+        let (sender, updates) = channel();
+        let link = reload::Player {
+            loader: live.loader(),
+            updates: sender,
+            lines: lines.clone(),
+            stop: stop.clone(),
+        };
         let mut player = Player {
             live,
             events,
+            updates,
+            update: None,
             stop,
             lines,
             voices: HashMap::new(),
@@ -277,28 +297,45 @@ impl Playback {
             pattern,
             sounds,
         }));
-        let result = match &self.program {
-            Program::Loop(pattern) => player.play_pattern(pattern, self.preview),
-            Program::Once(sounds, is_batch) => player.play_sounds(sounds, *is_batch),
-        };
-        player.finish();
-        result
+        // Ends once `finish` has set `stop`.
+        std::thread::scope(|scope| {
+            let is_once = reloader.is_none();
+            if let Some(reloader) = reloader {
+                let thread = std::thread::Builder::new().name("aion-reload".to_owned());
+                let spawned = thread.spawn_scoped(scope, move || reloader.run(&link));
+                if let Err(e) = spawned {
+                    let message = format!("could not start a thread, so saves are ignored: {e}");
+                    player.warn(Diagnostic::warning(message));
+                }
+            }
+            let result = match self.version.program.clone() {
+                Program::Loop(pattern) => player.play_pattern(pattern, self.preview),
+                Program::Sounds(sounds, is_batch) => player.play_sounds(sounds, is_batch, is_once),
+            };
+            player.finish();
+            result
+        })
     }
 }
 
 /// Why playing ended early.
 enum Halt {
     Interrupted,
+    /// [`Player::update`] should be played instead.
+    Updated,
     Failed(Error),
 }
 
 struct Player<'a> {
     live: Live,
     events: Receiver<Event>,
+    updates: Receiver<Update>,
+    /// The next one to deal with.
+    update: Option<Update>,
     stop: &'a AtomicBool,
     lines: &'a Sender<Line>,
-    /// The engines of the voices that have not ended.
-    voices: HashMap<i32, Arc<str>>,
+    /// The voices that have not ended.
+    voices: HashMap<i32, Voice>,
     /// Those of them that `scsynth` said it started.
     started: HashSet<i32>,
     /// When to set the gates of voices to 0, in OSC time. `scsynth` can only
@@ -310,6 +347,17 @@ struct Player<'a> {
     /// The engines that were reported for voices that do not end.
     warned: HashSet<Arc<str>>,
     clipping: Clipping,
+}
+
+/// A voice that was sent to `scsynth`.
+struct Voice {
+    engine: Arc<str>,
+    /// When it starts, in OSC time.
+    start: u64,
+    /// The index of its track.
+    track: usize,
+    /// The parameters that its step sets.
+    overrides: Arc<Params>,
 }
 
 /// Which bar or sound the clipping belongs to. `scsynth` works ahead, so it
@@ -329,31 +377,40 @@ struct Clipping {
 
 impl Player<'_> {
     /// Loops the pattern until something stops it.
-    fn play_pattern(&mut self, pattern: &Pattern, preview: Preview) -> Result<(), Halt> {
-        let Pattern { structure, events } = pattern;
-        let cycle_seconds = structure.cycle_seconds();
-        let bar_seconds = cycle_seconds / f64::from(structure.bars);
+    fn play_pattern(&mut self, mut pattern: Pattern, preview: Preview) -> Result<(), Halt> {
+        // What to go on with from the next bar line.
+        let mut next: Option<Pattern> = None;
         // Each track's last voice.
-        let mut last = vec![None; structure.tracks.len()];
+        let mut last = vec![None; pattern.structure.tracks.len()];
         let mut start = after(now(), LOOKAHEAD);
-        // What comes next: a hit, counted over all cycles, and a bar.
+        // What to send next: a hit, counted over all cycles, and a bar line.
         let mut hit = 0u64;
         let mut bar = 0u64;
-        // The next bar to tell scsynth about.
-        let mut announced = 0u64;
-        let count = events.len() as u64;
+        // The bar line that was sent last, until it is printed.
+        let mut upcoming: Option<(u64, Line)> = None;
         loop {
-            let hit_seconds = (count > 0).then(|| {
-                let event = &events[(hit % count) as usize];
-                (hit / count) as f64 * cycle_seconds + event.time
-            });
-            let bar_seconds = bar as f64 * bar_seconds;
-            let next = hit_seconds.map_or(bar_seconds, |seconds| seconds.min(bar_seconds));
+            if let Some(update) = self.update.take() {
+                self.apply(update, &mut pattern, &mut next);
+            }
+
+            let Pattern { structure, events } = &pattern;
+            let bars = u64::from(structure.bars);
+            let cycle_seconds = structure.cycle_seconds();
+            let line_seconds = bar as f64 * (cycle_seconds / f64::from(structure.bars));
+            let count = events.len() as u64;
+            let event = (count > 0).then(|| &events[(hit % count) as usize]);
+            // A hit on a bar line comes after the line. This compares whole
+            // numbers, as the times are rounded.
+            let event = event.filter(|event| hit / count * bars + u64::from(event.bar()) < bar);
+            let next_seconds = match event {
+                Some(event) => (hit / count) as f64 * cycle_seconds + event.time,
+                None => line_seconds,
+            };
 
             // Being a little late is made up for. But after the computer slept
             // or this process was suspended, it would play all that was missed
             // at once.
-            let late = between(after(start, seconds(next)), now());
+            let late = between(after(start, seconds(next_seconds)), now());
             if late > LOOKAHEAD {
                 start = after(start, late + LOOKAHEAD);
                 self.warn(Diagnostic::warning(format!(
@@ -362,38 +419,41 @@ impl Player<'_> {
                 )));
             }
 
-            let bar_time = after(start, seconds(bar_seconds));
-            let bar_ahead = between(after(now(), LOOKAHEAD), bar_time);
-            if announced == bar && bar_ahead.is_zero() {
-                self.announce(bar_time);
-                announced += 1;
+            if let Some((_, line)) = upcoming.take_if(|(at, _)| between(now(), *at).is_zero()) {
+                self.begin(line);
             }
-            if between(now(), bar_time).is_zero() {
-                let bars = u64::from(structure.bars);
-                self.begin(Line::Bar {
-                    cycle: bar / bars + 1,
-                    bar: (bar % bars) as u32 + 1,
-                });
-                bar += 1;
-                continue;
-            }
-            let bar_wait = if announced == bar {
-                bar_ahead
-            } else {
-                between(now(), bar_time)
-            };
-            let Some(hit_seconds) = hit_seconds else {
-                self.listen(after(now(), bar_wait), None)?;
-                continue;
-            };
-            let time = after(start, seconds(hit_seconds));
-            let wait = between(after(now(), LOOKAHEAD), time);
+            let time = after(start, seconds(next_seconds));
+            let mut wait = between(after(now(), LOOKAHEAD), time);
             if !wait.is_zero() {
-                self.listen(after(now(), wait.min(bar_wait)), None)?;
+                if let Some((at, _)) = &upcoming {
+                    wait = wait.min(between(now(), *at));
+                }
+                self.listen(after(now(), wait), None)?;
                 continue;
             }
 
-            let event = &events[(hit % count) as usize];
+            let Some(event) = event else {
+                // Nothing on or after this line was sent, so this is where
+                // another pattern can start.
+                if let Some(next) = next.take() {
+                    self.leave_tracks(&mut last, &next, preview, time);
+                    pattern = next;
+                    start = time;
+                    hit = 0;
+                    bar = 0;
+                }
+                // A bar takes longer than the time that it is sent ahead, so
+                // the last one was printed.
+                self.announce(time);
+                let bars = u64::from(pattern.structure.bars);
+                let line = Line::Bar {
+                    cycle: bar / bars + 1,
+                    bar: (bar % bars) as u32 + 1,
+                };
+                upcoming = Some((time, line));
+                bar += 1;
+                continue;
+            };
             let last = &mut last[event.track];
             if let Some(voice) = last.take()
                 && preview == Preview::Digitakt
@@ -402,8 +462,14 @@ impl Player<'_> {
                 self.cut(time, voice);
             }
             let seed = event.synth_seed(hit / count + 1);
+            let voice = Voice {
+                engine: event.engine.clone(),
+                start: time,
+                track: event.track,
+                overrides: event.overrides.clone(),
+            };
             // `None` leaves the hit out while scsynth restarts.
-            *last = self.start(time, &event.engine, &event.params(), seed, event.duration);
+            *last = self.start(voice, &event.params(), seed, event.duration);
             if let Some(voice) = *last
                 && preview == Preview::Stereo
             {
@@ -418,22 +484,178 @@ impl Player<'_> {
         }
     }
 
-    /// Plays each sound once, one at a time.
-    fn play_sounds(&mut self, sounds: &[NamedSound], is_batch: bool) -> Result<(), Halt> {
+    /// Changes the parameters of `pattern` at once if that is all that is new.
+    /// Otherwise, makes the update the `next` pattern.
+    fn apply(&mut self, update: Update, pattern: &mut Pattern, next: &mut Option<Pattern>) {
+        let Update {
+            version,
+            changed_engines,
+            recovered,
+        } = update;
+        let Program::Loop(new) = version.program else {
+            return;
+        };
+        let mut is_told = !changed_engines.is_empty();
+        if is_told {
+            self.tell_reload(Change::Engine, changed_engines, None);
+        }
+        let difference = pattern.structure.difference(&new.structure);
+        let inspected = Some(check::inspect_pattern(&new.structure));
+        match difference {
+            Some(Difference::Structure) => {
+                let waiting = next.as_ref().map(|next| &next.structure);
+                let is_new = waiting.is_none_or(|old| old.difference(&new.structure).is_some());
+                if is_new {
+                    self.tell_reload(Change::Structural, Vec::new(), inspected);
+                    is_told = true;
+                }
+                *next = Some(new);
+            }
+            Some(Difference::Params) => {
+                self.set_params(&pattern.structure, &new.structure, &version.engines);
+                self.tell_reload(Change::Parameter, Vec::new(), inspected);
+                is_told = true;
+                *pattern = new;
+                *next = None;
+            }
+            None => {
+                if next.take().is_some() && !is_told {
+                    self.tell_reload(Change::None, Vec::new(), None);
+                    is_told = true;
+                }
+            }
+        }
+        if recovered && !is_told {
+            self.tell_reload(Change::None, Vec::new(), None);
+        }
+    }
+
+    /// Brings the voices up to date with the sounds of their tracks. The two
+    /// patterns only differ in parameters.
+    fn set_params(&self, old: &Structure, new: &Structure, engines: &BTreeMap<String, Engine>) {
+        for (index, (old, new)) in old.tracks.iter().zip(&new.tracks).enumerate() {
+            let (engine, old, new) = (&new.sound.engine, &old.sound.params, &new.sound.params);
+            let mut changes = Params::clone(new);
+            changes.retain(|name, value| old.get(name) != Some(value));
+            // One that is not set any more goes back to the engine's default.
+            let specs = engines.get(&**engine).and_then(|e| e.specs.as_ref());
+            for name in old.keys().filter(|name| !new.contains_key(*name)) {
+                if let Some(spec) = specs.and_then(|specs| specs.get(name)) {
+                    changes.insert(name.clone(), spec.default);
+                }
+            }
+            // This can include voices from before the last structural change.
+            let voices = self.voices.iter();
+            for (id, voice) in voices.filter(|(_, v)| v.track == index && v.engine == *engine) {
+                let mut changes = changes.clone();
+                changes.retain(|name, _| !voice.overrides.contains_key(name));
+                if changes.is_empty() {
+                    continue;
+                }
+                // Some voices were sent already but are still to start.
+                let has_started = self.started.contains(id);
+                let time = if has_started { NOW } else { voice.start };
+                self.live.set_at(time, *id, &changes);
+            }
+        }
+    }
+
+    /// Prepares each track's last voice for the pattern that starts at `time`.
+    /// The voice rings on until the next hit on its track, as it does within a
+    /// pattern, or is cut off if no such hit will come.
+    fn leave_tracks(
+        &mut self,
+        last: &mut Vec<Option<i32>>,
+        next: &Pattern,
+        preview: Preview,
+        time: u64,
+    ) {
+        let played: HashSet<_> = next.events.iter().map(|event| event.track).collect();
+        for (track, voice) in last.iter_mut().enumerate() {
+            if !played.contains(&track)
+                && let Some(voice) = voice.take()
+                // In stereo, voices always ring on, up to their limit.
+                && preview == Preview::Digitakt
+                && self.voices.contains_key(&voice)
+            {
+                self.cut(time, voice);
+            }
+        }
+        last.resize(next.structure.tracks.len(), None);
+    }
+
+    /// Plays the sounds once, or now and again after each update.
+    fn play_sounds(
+        &mut self,
+        mut sounds: Vec<NamedSound>,
+        mut is_batch: bool,
+        is_once: bool,
+    ) -> Result<(), Halt> {
         let mut time = after(now(), LOOKAHEAD);
+        loop {
+            match self.play_once(&sounds, is_batch, time) {
+                Ok(()) if is_once => return Ok(()),
+                Ok(()) | Err(Halt::Updated) => {}
+                Err(halt) => return Err(halt),
+            }
+            let update = loop {
+                if let Some(update) = self.update.take() {
+                    break update;
+                }
+                self.listen(after(now(), LOOKAHEAD), None)?;
+            };
+            let Program::Sounds(new, new_is_batch) = update.version.program else {
+                continue;
+            };
+            let has_engines = !update.changed_engines.is_empty();
+            if has_engines {
+                self.tell_reload(Change::Engine, update.changed_engines, None);
+            }
+            match difference(&sounds, &new) {
+                Some(Difference::Params) => {
+                    self.tell_reload(Change::Parameter, Vec::new(), None);
+                }
+                Some(Difference::Structure) => {
+                    self.tell_reload(Change::Structural, Vec::new(), None);
+                }
+                None if has_engines => {}
+                None => self.tell_reload(Change::None, Vec::new(), None),
+            }
+            (sounds, is_batch) = (new, new_is_batch);
+            time = after(now(), LOOKAHEAD);
+            let voices: Vec<_> = self.voices.keys().copied().collect();
+            for voice in voices {
+                self.cut(time, voice);
+            }
+        }
+    }
+
+    /// Plays each sound once, one at a time, from `time` on. An update ends it
+    /// early.
+    fn play_once(
+        &mut self,
+        sounds: &[NamedSound],
+        is_batch: bool,
+        mut time: u64,
+    ) -> Result<(), Halt> {
         for NamedSound { name, sound } in sounds {
             let seed = sound.synth_seed();
             let voice = loop {
-                let voice = self.start(time, &sound.engine, &sound.params, seed, sound.duration);
-                if let Some(voice) = voice {
+                let voice = Voice {
+                    engine: sound.engine.clone(),
+                    start: time,
+                    track: 0,
+                    overrides: Arc::default(),
+                };
+                if let Some(voice) = self.start(voice, &sound.params, seed, sound.duration) {
                     break voice;
                 }
                 // scsynth is being started again.
-                self.listen(after(now(), LOOKAHEAD), None)?;
+                self.listen_or_update(after(now(), LOOKAHEAD), None)?;
                 time = after(now(), LOOKAHEAD);
             };
             self.announce(time);
-            self.listen(time, None)?;
+            self.listen_or_update(time, None)?;
             self.begin(Line::Sound(check::inspect_sound(name, sound)));
 
             let limit = if is_batch {
@@ -442,7 +664,7 @@ impl Player<'_> {
                 seconds(sound.duration.unwrap_or(0.0) + CAP_SECONDS)
             };
             // Early enough to start the next one in time.
-            self.listen(after(time, limit - LOOKAHEAD), Some(voice))?;
+            self.listen_or_update(after(time, limit - LOOKAHEAD), Some(voice))?;
             time = if self.voices.contains_key(&voice) {
                 let limit = after(time, limit);
                 self.cut(limit, voice);
@@ -465,9 +687,9 @@ impl Player<'_> {
         // The last one may just have been cut off.
         while !self.voices.is_empty() && !between(now(), after(time, LOOKAHEAD)).is_zero() {
             let voice = self.voices.keys().next().copied();
-            self.listen(after(time, LOOKAHEAD), voice)?;
+            self.listen_or_update(after(time, LOOKAHEAD), voice)?;
         }
-        self.listen(after(now(), TAIL), None)
+        self.listen_or_update(after(now(), TAIL), None)
     }
 
     /// Tells `scsynth` when the next bar or sound starts.
@@ -485,21 +707,21 @@ impl Player<'_> {
         }
     }
 
-    /// Starts a voice at `time`. `None` while `scsynth` is being restarted.
+    /// Starts a voice. `None` while `scsynth` is being restarted.
     fn start(
         &mut self,
-        time: u64,
-        engine: &Arc<str>,
+        voice: Voice,
         params: &Params,
         seed: u32,
         duration: Option<f64>,
     ) -> Option<i32> {
-        let voice = self.live.play_at(time, engine, params, seed)?;
-        self.voices.insert(voice, engine.clone());
+        let time = voice.start;
+        let id = self.live.play_at(time, &voice.engine, params, seed)?;
+        self.voices.insert(id, voice);
         if let Some(duration) = duration {
-            self.releases.push((after(time, seconds(duration)), voice));
+            self.releases.push((after(time, seconds(duration)), id));
         }
-        Some(voice)
+        Some(id)
     }
 
     /// Cuts off the voices that sounded for too long by OSC time `ahead`.
@@ -512,7 +734,7 @@ impl Player<'_> {
                 self.voices.remove(&voice);
                 continue;
             }
-            let Some(engine) = self.voices.get(&voice).cloned() else {
+            let Some(engine) = self.voices.get(&voice).map(|v| v.engine.clone()) else {
                 continue;
             };
             self.cut(time, voice);
@@ -541,7 +763,17 @@ impl Player<'_> {
         self.live.cut_at(time, voice);
     }
 
-    /// Handles what happens until `until`, or until `voice` has ended.
+    /// Like [`Player::listen`], but an update is a reason to halt.
+    fn listen_or_update(&mut self, until: u64, voice: Option<i32>) -> Result<(), Halt> {
+        self.listen(until, voice)?;
+        if self.update.is_some() {
+            return Err(Halt::Updated);
+        }
+        Ok(())
+    }
+
+    /// Handles what happens until `until`, until `voice` has ended, or until
+    /// there is an update.
     fn listen(&mut self, until: u64, voice: Option<i32>) -> Result<(), Halt> {
         loop {
             if self.stop.load(Ordering::Relaxed) {
@@ -557,7 +789,11 @@ impl Player<'_> {
                 !is_due
             });
             self.enforce_limits(ahead);
-            if voice.is_some_and(|voice| !self.voices.contains_key(&voice)) {
+            if self.update.is_none() {
+                self.update = self.updates.try_recv().ok();
+            }
+            if self.update.is_some() || voice.is_some_and(|voice| !self.voices.contains_key(&voice))
+            {
                 return Ok(());
             }
             let releases = self.releases.iter().map(|(time, _)| *time);
@@ -567,7 +803,7 @@ impl Player<'_> {
             if wait.is_zero() {
                 return Ok(());
             }
-            let wait = due.fold(wait, Duration::min);
+            let wait = due.fold(wait.min(TICK), Duration::min);
             match self.events.recv_timeout(wait) {
                 Ok(event) => self.hear(event)?,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -591,7 +827,7 @@ impl Player<'_> {
                 self.limits.retain(|(_, id, _)| *id != voice);
             }
             Event::Overdue(voice) => {
-                if let Some(engine) = self.voices.get(&voice)
+                if let Some(Voice { engine, .. }) = self.voices.get(&voice)
                     && self.warned.insert(engine.clone())
                 {
                     let file = format!("{}/{engine}.scd", engines::DIRECTORY);
@@ -652,6 +888,14 @@ impl Player<'_> {
         let _ = self.lines.send(line);
     }
 
+    fn tell_reload(&self, change: Change, engines: Vec<String>, pattern: Option<InspectedPattern>) {
+        self.tell(Line::Reload(Reload {
+            change,
+            engines,
+            pattern,
+        }));
+    }
+
     fn warn(&self, warning: Diagnostic) {
         self.tell(Line::Warning(warning));
     }
@@ -659,4 +903,15 @@ impl Player<'_> {
 
 fn seconds(seconds: f64) -> Duration {
     Duration::from_secs_f64(seconds.clamp(0.0, MAX_SECONDS))
+}
+
+/// How the sounds of a batch differ from what they were.
+fn difference(old: &[NamedSound], new: &[NamedSound]) -> Option<Difference> {
+    if !old.iter().map(|s| &s.name).eq(new.iter().map(|s| &s.name)) {
+        return Some(Difference::Structure);
+    }
+    let pairs = old.iter().zip(new);
+    let differences = pairs.filter_map(|(old, new)| old.sound.difference(&new.sound));
+    // Anything but parameters counts more.
+    differences.max_by_key(|difference| *difference == Difference::Structure)
 }

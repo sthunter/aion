@@ -263,7 +263,7 @@ fn the_pattern_goes_on_where_it_was_after_being_suspended() {
 #[test]
 fn a_batch_names_each_sound_and_exits() {
     let library = library(PATTERN);
-    let args = ["play", "main.js", "--sound", "set", "--json"];
+    let args = ["play", "main.js", "--sound", "set", "--once", "--json"];
     let mut aion = Playing::start(&library, &args);
     assert_eq!(aion.next()["sounds"], json!(["set-1", "set-2"]));
     for (name, freq) in [("set-1", 100.0), ("set-2", 200.0)] {
@@ -279,6 +279,89 @@ fn a_batch_names_each_sound_and_exits() {
 }
 
 #[test]
+fn check_and_export_work_while_it_plays_and_saves_change_what_plays() {
+    let library = library(PATTERN);
+    let save = |file: &str, text: &str| fs::write(library.path().join(file), text).unwrap();
+    let mut aion = Playing::start(&library, &["play", "main.js", "--json"]);
+    aion.next_of("bar");
+    let run = |args: &[&str]| -> Value {
+        let output = command(&library, args).output().unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    // Each compiles or finds the changed engine, whoever is first.
+    for round in 0..3 {
+        save(
+            "engines/tone.scd",
+            &TONE.replace("0.1)", &format!("0.2{round})")),
+        );
+        let checked = run(&["check", "--json"]);
+        assert_eq!(checked["ok"], true, "{checked}");
+        let exported = run(&["export", "main.js", "--json"]);
+        assert_eq!(exported["ok"], true, "{exported}");
+        assert_eq!(exported["result"]["sounds"].as_array().unwrap().len(), 3);
+        let reload = aion.next_of("reload");
+        let expected = json!({
+            "type": "reload", "change": "engine", "engines": ["tone"], "pattern": null,
+        });
+        assert_eq!(reload, expected);
+    }
+
+    // The others report a problem in their own way, and playing goes on.
+    save("main.js", &PATTERN.replace("[low.", "[\nlow,"));
+    let error = aion.next_of("error");
+    assert_eq!(error["code"], "js_failed");
+    assert_eq!(error["diagnostics"][0]["file"], "main.js");
+    assert_eq!(run(&["check", "--json"])["ok"], false);
+    save("main.js", &PATTERN.replace("freq: 50", "freq: 60"));
+    let reload = aion.next_of("reload");
+    assert_eq!(reload["change"], "parameter");
+    assert_eq!(reload["pattern"]["tracks"][0]["params"]["freq"], 60.0);
+    save("main.js", &PATTERN.replace("bars: 2", "bars: 1"));
+    let reload = aion.next_of("reload");
+    assert_eq!(reload["change"], "structural");
+    assert_eq!(reload["pattern"]["bars"], 1);
+    // The hits of the next bar may have been sent already.
+    let first = json!({"type": "bar", "cycle": 1, "bar": 1});
+    assert!(aion.next_of("bar") == first || aion.next_of("bar") == first);
+    aion.signal("INT");
+    assert_eq!(aion.next_of("stop")["reason"], "interrupted");
+    assert_eq!(aion.wait().code(), Some(0));
+    // Each of the 9 exports ran one too.
+    assert_clean(&library, 1 + 9);
+}
+
+#[test]
+fn a_sound_stays_open_and_plays_again_after_a_save() {
+    let library = library(PATTERN);
+    let args = ["play", "main.js", "--sound", "low"];
+    let mut aion = Playing::start(&library, &args);
+    assert_eq!(aion.line().unwrap(), "playing main.js: low");
+    aion.line();
+    assert_eq!(aion.line().unwrap(), "low: tone { freq: 50 }, seed 7");
+    // Longer than the sound.
+    std::thread::sleep(Duration::from_millis(500));
+    fs::write(library.path().join("main.js"), "oops(").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let text = PATTERN.replace("freq: 50", "freq: 70");
+    fs::write(library.path().join("main.js"), text).unwrap();
+    assert_eq!(aion.line().unwrap(), "reloaded: new parameters");
+    assert_eq!(aion.line().unwrap(), "low: tone { freq: 70 }, seed 7");
+    aion.signal("INT");
+    assert_eq!(aion.line().unwrap(), "stopped");
+    assert_eq!(aion.wait().code(), Some(0));
+    let errors = aion.errors();
+    let errors: Vec<_> = errors.lines().collect();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].starts_with("main.js:1: error: "), "{errors:?}");
+    assert_eq!(
+        errors[1],
+        "aion: could not evaluate main.js; what played before goes on"
+    );
+    assert_clean(&library, 1);
+}
+
+#[test]
 fn text_shows_the_pattern_tempo_and_bars() {
     let library = library(PATTERN);
     let mut aion = Playing::start(&library, &["play", "main.js", "--preview", "stereo"]);
@@ -286,6 +369,21 @@ fn text_shows_the_pattern_tempo_and_bars() {
     while text.last().is_none_or(|line| line != "cycle 2, bar 1") {
         text.push(aion.line().unwrap());
     }
+    let save = |text: &str| fs::write(library.path().join("main.js"), text).unwrap();
+    save(&PATTERN.replace("x..x", "xx.x"));
+    let reload = [
+        "reloaded: new pattern from the next bar",
+        "  pattern: 480 bpm, bars 2, swing 50, seed 0",
+        "    track 1: x...xx.x  tone { freq: 50 }, seed 7",
+    ];
+    let mut line = aion.line().unwrap();
+    while line.starts_with("cycle") {
+        line = aion.line().unwrap();
+    }
+    assert_eq!(line, reload[0]);
+    assert_eq!(aion.line().unwrap(), reload[1]);
+    assert_eq!(aion.line().unwrap(), reload[2]);
+    while aion.line().unwrap() != "cycle 1, bar 1" {}
     aion.signal("INT");
     let expected = [
         "playing main.js",
@@ -300,7 +398,7 @@ fn text_shows_the_pattern_tempo_and_bars() {
     assert_eq!(aion.line().unwrap(), "stopped");
     assert_eq!(aion.wait().code(), Some(0));
 
-    let mut aion = Playing::start(&library, &["play", "main.js", "--sound", "low"]);
+    let mut aion = Playing::start(&library, &["play", "main.js", "--sound", "low", "--once"]);
     let text: Vec<_> = std::iter::from_fn(|| aion.line()).collect();
     assert_eq!(text[0], "playing main.js: low");
     assert_eq!(text[2..], ["low: tone { freq: 50 }, seed 7", "stopped"]);
@@ -331,6 +429,7 @@ fn wrong_usage_is_a_line_too() {
         (&["--json", "play"], "<FILE>"),
         (&["play", "main.js", "--preview", "foo", "--json"], "'foo'"),
         (&["play", "main.js", "--loud", "--json"], "'--loud'"),
+        (&["play", "main.js", "--once", "--json"], "--sound <SOUND>"),
     ] {
         let (code, line) = run(args);
         assert_eq!(code, Some(2), "{args:?}");

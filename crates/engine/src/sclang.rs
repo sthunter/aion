@@ -7,6 +7,8 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,9 @@ pub(crate) const COMPILE: &str = include_str!("sclang/compile.scd");
 
 /// Tells `sclang` to run what it has read so far.
 const RUN: char = '\u{1b}';
+
+/// How often to look whether the answer is still wanted.
+const TICK: Duration = Duration::from_millis(20);
 
 /// How much posted text to keep from one request.
 const MAX_POSTED: usize = 64 << 10;
@@ -130,11 +135,14 @@ pub(crate) struct Output {
 pub(crate) enum Lost {
     TimedOut,
     Quit,
+    /// The answer is not wanted any more, see [`Worker::stop_with`].
+    Stopped,
 }
 
 pub(crate) struct Worker {
     sclang: PathBuf,
     limits: Limits,
+    stop: Arc<AtomicBool>,
     process: Option<Process>,
 }
 
@@ -144,8 +152,14 @@ impl Worker {
         Self {
             sclang: sclang.to_owned(),
             limits,
+            stop: Arc::default(),
             process: None,
         }
+    }
+
+    /// Setting `stop` makes every compile fail soon, also one that runs.
+    pub fn stop_with(&mut self, stop: Arc<AtomicBool>) {
+        self.stop = stop;
     }
 
     /// The process ID of `sclang` while it runs.
@@ -162,16 +176,19 @@ impl Worker {
         def_path: &Path,
     ) -> Result<Result<(Reply, String), Lost>, Error> {
         let arguments = [literal(path)?, literal(def_path)?];
-        let mut process = match self.process.take() {
+        // One that ended since the last compile says nothing about this file.
+        let mut kept = self.process.take();
+        let mut process = match kept.take_if(|kept| kept.process.exited().is_none()) {
             Some(process) => process,
-            None => Process::start(&self.sclang, self.limits.startup)?,
+            None => Process::start(&self.sclang, self.limits.startup, &self.stop)?,
         };
 
         let marker = process.next_marker();
         let [path, def_path] = arguments;
         let code = format!("{COMPILE}.value({path}, {def_path}, \"{marker}\");");
         // A process that is not put back is killed.
-        let (reply, posted) = match process.request(&code, &marker, self.limits.compile) {
+        let (reply, posted) = match process.request(&code, &marker, self.limits.compile, &self.stop)
+        {
             Ok(answer) => answer,
             Err((lost, _)) => return Ok(Err(lost)),
         };
@@ -212,7 +229,7 @@ struct Process {
 }
 
 impl Process {
-    fn start(sclang: &Path, limit: Duration) -> Result<Self, Error> {
+    fn start(sclang: &Path, limit: Duration, stop: &AtomicBool) -> Result<Self, Error> {
         let fail = |reason: String| {
             Error::new(
                 "sclang_failed",
@@ -248,13 +265,14 @@ impl Process {
         let marker = process.next_marker();
         let ready = format!("Post << \"\\n\" << \"{marker}\" << \"\\n\";");
         process
-            .request(&ready, &marker, limit)
+            .request(&ready, &marker, limit, stop)
             .map_err(|(lost, posted)| {
                 let reason = match lost {
                     Lost::TimedOut => {
                         format!("it was not ready within {} seconds", limit.as_secs())
                     }
                     Lost::Quit => "it quit".to_owned(),
+                    Lost::Stopped => "it was stopped".to_owned(),
                 };
                 let errors: Vec<_> = posted.lines().filter(|l| l.contains("ERROR")).collect();
                 let detail = match errors.first() {
@@ -276,13 +294,14 @@ impl Process {
     }
 
     /// Runs `code` and waits for a line that starts with `marker`. Returns the
-    /// rest of that line and the text posted before it. On failure, returns the
-    /// text posted so far.
+    /// rest of that line and the text posted before it. On failure, which setting
+    /// `stop` also causes, returns the text posted so far.
     fn request(
         &mut self,
         code: &str,
         marker: &str,
         limit: Duration,
+        stop: &AtomicBool,
     ) -> Result<(String, String), (Lost, String)> {
         let deadline = Instant::now() + limit;
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
@@ -298,9 +317,12 @@ impl Process {
             if left.is_zero() {
                 return Err((Lost::TimedOut, text(&posted)));
             }
-            let bytes = match self.posted.recv_timeout(left) {
+            if stop.load(Ordering::Relaxed) {
+                return Err((Lost::Stopped, text(&posted)));
+            }
+            let bytes = match self.posted.recv_timeout(left.min(TICK)) {
                 Ok(bytes) => bytes,
-                Err(RecvTimeoutError::Timeout) => return Err((Lost::TimedOut, text(&posted))),
+                Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return Err((Lost::Quit, text(&posted))),
             };
             for piece in bytes.split_inclusive(|byte| *byte == b'\n') {

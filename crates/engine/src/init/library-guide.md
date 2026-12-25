@@ -85,21 +85,37 @@ The `digitakt-1` export is already mono, so to measure mono loss export with
 `--profile stereo`, which replaces the same file.
 
 The user listens with the play command. It loops the file's pattern through the
-speakers until Ctrl-C, or plays one sound or batch once:
+speakers until Ctrl-C, or plays one sound or batch now and after each save:
 
 ```sh
 aion play patterns/first.js
 aion play patterns/first.js --sound kick
+aion play patterns/first.js --sound kick --once
 aion play patterns/first.js --preview stereo
 ```
+
+While it plays, it follows what is saved, so the user hears your edits at once:
+
+- New values for the params of a `sound` apply to what sounds now and to later
+  hits. A step that sets a param itself keeps its value.
+- Any other change of the pattern, alone or together with params, starts at the
+  next bar, in time. In the last quarter of a second before a bar line, that can
+  be the bar after it. Cycles count from 1 again.
+- A changed engine is compiled and plays from the next hit.
+- After an error, it reports `file:line: message` and goes on with the last
+  version that worked, until the file is fixed.
+
+With `--sound`, each save plays the sound or batch from its start, and `--once`
+ends it after the first time. A new `audio_device` in `aion.json` needs a restart.
+You can check and export while it plays.
 
 The default preview, `digitakt`, is what the hardware does: mono, and a new hit
 on a track cuts off the last one there. `stereo` lets hits ring over each other,
 each for at most 10 seconds after its release, or after its start if it has no
 `duration`.
 Only play something when the user asks for it, as it makes sound and does not
-end by itself. If it reports clipping, lower `amp`. It warns if an engine keeps
-sounding after its `gate` goes to 0.
+end by itself, except with `--once`. If it reports clipping, lower `amp`. It
+warns if an engine keeps sounding after its `gate` goes to 0.
 
 Add `--json` to read the result as a program. It prints one line:
 
@@ -111,7 +127,10 @@ aion analyze exports/kick.wav --json
 ```
 
 Only the play command prints more lines, one object each, while it plays. Each
-has a `type`: `start`, `sound`, `bar`, `clip`, `warning`, `error` or `stop`.
+has a `type`: `start`, `sound`, `bar`, `clip`, `reload`, `warning`, `error` or
+`stop`. A `reload` says in `change` what a save changed: `parameter`,
+`structural`, `engine`, or `none` when all is as it was, such as after an error.
+Once it has started, only `stop` means that it ended, not `error`.
 
 For the others, success is `{"ok": true, "result": ..., "diagnostics": [...]}`.
 Failure has a non-zero exit code and is

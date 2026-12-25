@@ -63,7 +63,33 @@ pub struct Structure {
     pub tracks: Vec<Track>,
 }
 
+/// What it takes to get from one sound or pattern to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Difference {
+    /// Only parameters of sounds differ, not those of single steps.
+    Params,
+    /// Anything else, with or without parameters.
+    Structure,
+}
+
 impl Sound {
+    /// How `new` differs, wherever either was made. `None` if they are alike.
+    pub fn difference(&self, new: &Sound) -> Option<Difference> {
+        // Lists every field, so that a new one cannot be forgotten.
+        let Sound {
+            engine,
+            params,
+            duration,
+            seed,
+            vary,
+            origin: _,
+        } = self;
+        if (engine, duration, seed, vary) != (&new.engine, &new.duration, &new.seed, &new.vary) {
+            return Some(Difference::Structure);
+        }
+        (*params != new.params).then_some(Difference::Params)
+    }
+
     /// The seed to play the sound with outside a pattern. It is that of a hit
     /// on the first step of the first track of a pattern with seed 0. There are
     /// no cycles here for `vary` to count.
@@ -108,6 +134,39 @@ impl Pattern {
 }
 
 impl Structure {
+    /// How `new` differs, wherever either was made. `None` if they are alike.
+    pub fn difference(&self, new: &Structure) -> Option<Difference> {
+        let Structure {
+            bpm,
+            bars,
+            swing,
+            seed,
+            tracks,
+        } = self;
+        if (bpm, bars, swing, seed) != (&new.bpm, &new.bars, &new.swing, &new.seed)
+            || tracks.len() != new.tracks.len()
+        {
+            return Some(Difference::Structure);
+        }
+        let mut result = None;
+        for (old, new) in tracks.iter().zip(&new.tracks) {
+            let Track {
+                sound,
+                steps,
+                origin: _,
+            } = old;
+            if *steps != new.steps {
+                return Some(Difference::Structure);
+            }
+            match sound.difference(&new.sound) {
+                None => {}
+                Some(Difference::Params) => result = Some(Difference::Params),
+                Some(Difference::Structure) => return Some(Difference::Structure),
+            }
+        }
+        result
+    }
+
     /// Steps in one cycle.
     pub fn steps(&self) -> u32 {
         self.bars * STEPS_PER_BAR
@@ -159,6 +218,11 @@ impl Structure {
 }
 
 impl Event {
+    /// The bar of the cycle that this hit is in, from 0.
+    pub fn bar(&self) -> u32 {
+        self.step / STEPS_PER_BAR
+    }
+
     /// The parameters to play this hit with.
     pub fn params(&self) -> Params {
         merge(&self.base, &self.overrides)

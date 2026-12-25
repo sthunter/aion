@@ -11,7 +11,8 @@ mod tokens;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::{EvalOptions, intrinsic};
@@ -36,6 +37,9 @@ const THREAD_STACK: usize = 8 << 20;
 
 /// Extra time for the engine to stop by itself once its time is up.
 const STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// How often to look whether the result is still wanted.
+const TICK: Duration = Duration::from_millis(20);
 
 /// Everything the engine offers except `Date`, `performance` and `WeakRef`,
 /// which would make results depend on the clock or on garbage collection.
@@ -116,6 +120,23 @@ pub fn evaluate_with(
     file: &Path,
     limits: Limits,
 ) -> Result<Evaluation, Error> {
+    let stop = AtomicBool::new(false);
+    evaluate_watched(library_root, file, limits, Arc::new(|_| ()), &stop)
+}
+
+/// Told the path of each file that an evaluation needs, just before it looks
+/// for the file. The same path can come more than once.
+pub(crate) type OnFile = Arc<dyn Fn(PathBuf) + Send + Sync>;
+
+/// Like [`evaluate_with`]. `on_file` learns of `file` and of every import, even
+/// if there is no such file. Setting `stop` gives up, with any error.
+pub(crate) fn evaluate_watched(
+    library_root: &Path,
+    file: &Path,
+    limits: Limits,
+    on_file: OnFile,
+    stop: &AtomicBool,
+) -> Result<Evaluation, Error> {
     let unreadable = |message: String| {
         Error::new(
             "js_unreadable",
@@ -123,6 +144,7 @@ pub fn evaluate_with(
         )
         .with_diagnostic(Diagnostic::error(message).in_file(file))
     };
+    on_file(library_root.join(file));
     let root = library_root
         .canonicalize()
         .map_err(|e| unreadable(e.to_string()))?;
@@ -140,11 +162,22 @@ pub fn evaluate_with(
         .name("aion-js".to_owned())
         .stack_size(THREAD_STACK)
         .spawn(move || {
-            let _ = sender.send(run(root, &entry, source, limits));
+            let _ = sender.send(run(root, &entry, source, limits, on_file));
         })
         .map_err(|e| internal(format!("could not start the JavaScript engine: {e}")))?;
 
-    let failure = match receiver.recv_timeout(limits.time + STOP_GRACE) {
+    let deadline = Instant::now() + limits.time + STOP_GRACE;
+    let answer = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(left.min(TICK)) {
+            Err(mpsc::RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => {
+                return Err(internal(format!("stopped evaluating {name}")));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {}
+            answer => break answer,
+        }
+    };
+    let failure = match answer {
         Ok(Ok(evaluation)) => return Ok(evaluation),
         Ok(Err(failure)) => failure,
         Err(mpsc::RecvTimeoutError::Timeout) => Failure::timeout(limits),
@@ -209,7 +242,13 @@ impl Failure {
     }
 }
 
-fn run(root: PathBuf, entry: &str, source: String, limits: Limits) -> Result<Evaluation, Failure> {
+fn run(
+    root: PathBuf,
+    entry: &str,
+    source: String,
+    limits: Limits,
+    on_file: OnFile,
+) -> Result<Evaluation, Failure> {
     let sources = Rc::new(RefCell::new(Sources::new()));
 
     let engine_error = |e: rquickjs::Error| Failure::new(format!("JavaScript engine: {e}"));
@@ -220,6 +259,7 @@ fn run(root: PathBuf, entry: &str, source: String, limits: Limits) -> Result<Eva
         LibraryResolver {
             root: root.clone(),
             sources: sources.clone(),
+            on_file,
         },
         LibraryLoader {
             root: root.clone(),
@@ -479,13 +519,18 @@ fn resolve(root: &Path, base: &str, specifier: &str) -> Result<String, String> {
             "imports must be paths to .js files in the library, starting with ./ or ../".to_owned(),
         );
     }
+    library_name(root, &imported_path(root, base, specifier))
+}
+
+fn imported_path(root: &Path, base: &str, specifier: &str) -> PathBuf {
     let directory = Path::new(base).parent().unwrap_or(Path::new(""));
-    library_name(root, &root.join(directory).join(specifier))
+    root.join(directory).join(specifier)
 }
 
 struct LibraryResolver {
     root: PathBuf,
     sources: Rc<RefCell<Sources>>,
+    on_file: OnFile,
 }
 
 impl Resolver for LibraryResolver {
@@ -496,6 +541,7 @@ impl Resolver for LibraryResolver {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
+        (self.on_file)(imported_path(&self.root, base, name));
         resolve(&self.root, base, name).map_err(|reason| {
             let sources = self.sources.borrow();
             let line = sources
