@@ -74,8 +74,23 @@ pub(crate) struct Description {
     /// The names that `metadata` has specs for.
     pub specs: Vec<String>,
     pub outputs: Vec<Output>,
-    /// Whether the `seed` control feeds `RandSeed.ir`.
-    pub seeded: bool,
+    /// In the order in which they run.
+    pub random: Vec<RandomUgen>,
+}
+
+/// A UGen that chooses or seeds a random generator.
+#[derive(Debug, Deserialize)]
+pub(crate) struct RandomUgen {
+    pub class: RandomClass,
+    /// Whether it runs as the voice starts and gets its control: exactly `voice`
+    /// for `RandID`, and anything made from `seed` for `RandSeed`.
+    pub fed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) enum RandomClass {
+    RandID,
+    RandSeed,
 }
 
 #[derive(Debug, Deserialize)]

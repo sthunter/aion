@@ -13,9 +13,10 @@ use aion_engine::wav::read_float;
 use tempfile::TempDir;
 
 /// Ends by itself. `right` is the level of the right channel.
-const HIT: &str = r#"SynthDef(\hit, { |out = 0, amp = 0.5, seed = 0, gate = 1,
+const HIT: &str = r#"SynthDef(\hit, { |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1,
 	freq = 440, noise = 0, right = 1, decay = 0.2|
 	var sig;
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	sig = SinOsc.ar(freq) + (WhiteNoise.ar * noise);
 	sig = sig * EnvGen.ar(Env.perc(0.001, decay), doneAction: 2);
@@ -27,15 +28,17 @@ const HIT: &str = r#"SynthDef(\hit, { |out = 0, amp = 0.5, seed = 0, gate = 1,
 "#;
 
 /// Sounds at an even level until the gate goes to 0.
-const HELD: &str = r#"SynthDef(\held, { |out = 0, amp = 0.5, seed = 0, gate = 1, release = 0.005|
+const HELD: &str = r#"SynthDef(\held, { |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1, release = 0.005|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, SinOsc.ar(440, 0, amp * EnvGen.ar(Env.asr(0, 1, release, 0), gate, doneAction: 2)) ! 2);
 }, metadata: (specs: (release: [0, 60])))
 "#;
 
 /// Divides by `by`, half a second in.
-const DIVIDED: &str = r#"SynthDef(\divided, { |out = 0, amp = 0.5, seed = 0, gate = 1, top = 1, by = 1|
+const DIVIDED: &str = r#"SynthDef(\divided, { |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1, top = 1, by = 1|
 	var late = Line.ar(1, 0, 0.5) <= 0;
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, Select.ar(late, [SinOsc.ar(440), DC.ar(top) / K2A.ar(by)]) * amp
 		* EnvGen.ar(Env.perc(0, 1), doneAction: 2) ! 2);
@@ -45,7 +48,8 @@ const DIVIDED: &str = r#"SynthDef(\divided, { |out = 0, amp = 0.5, seed = 0, gat
 /// Plays `unit` and never ends.
 fn endless(name: &str, unit: &str) -> String {
     format!(
-        r#"SynthDef(\{name}, {{ |out = 0, amp = 0.5, seed = 0, gate = 1|
+        r#"SynthDef(\{name}, {{ |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, {unit} * amp ! 2);
 }})

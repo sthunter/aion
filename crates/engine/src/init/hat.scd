@@ -1,10 +1,12 @@
 // Hi-hat: six square waves that clash, plus noise, keeping only the highs.
 (
-SynthDef(\hat, { |out = 0, amp = 0.5, seed = 0, gate = 1,
+SynthDef(\hat, { |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1,
 	freq = 320, noise = 0.4, lowCut = 7000, decay = 0.08|
 	var metal, hiss, sig;
 
-	// Makes the noise below the same every time for the same seed.
+	// Gives this voice noise of its own, whatever else plays, and makes it the
+	// same every time for the same seed.
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 
 	// 1. Metal: six square waves at ratios that never line up, which sounds like

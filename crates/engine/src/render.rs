@@ -24,6 +24,8 @@ pub(crate) const MEMORY_KB: &str = "262144";
 /// ended is not an error.
 const GROUP: i32 = 1;
 const VOICE: i32 = 1000;
+/// The random generator of the voice, which is alone in its `scsynth`.
+const GENERATOR: i32 = 0;
 /// Where a new node goes, after another one.
 const AFTER: i32 = 3;
 
@@ -241,13 +243,15 @@ pub(crate) fn problem(posted: &str) -> Option<&str> {
 }
 
 /// The message that starts `engine` as the node `id` in `group`, playing to the
-/// bus `out`.
+/// bus `out`. `generator` is the number of its random generator, which no other
+/// voice that sounds at the same time may have.
 pub(crate) fn start_voice(
     engine: &str,
     id: i32,
     group: i32,
     out: i32,
     seed: u32,
+    generator: i32,
     params: &Params,
 ) -> Vec<u8> {
     let mut args = vec![
@@ -268,6 +272,8 @@ pub(crate) fn start_voice(
         Arg::Int(1),
         Arg::Text("seed"),
         Arg::Float(seed as f32),
+        Arg::Text("voice"),
+        Arg::Int(generator),
     ]);
     message("/s_new", &args)
 }
@@ -287,11 +293,12 @@ pub(crate) fn voice_in_own_group(
     group: i32,
     out: i32,
     seed: u32,
+    generator: i32,
     params: &Params,
 ) -> [Vec<u8>; 4] {
     let own = id + 1;
     [
-        start_voice(engine, id, group, out, seed, params),
+        start_voice(engine, id, group, out, seed, generator, params),
         // The group comes second, so that a voice that did not start leaves no
         // group behind. Only the failure of the voice is worth reporting.
         ignore_errors(),
@@ -307,7 +314,15 @@ fn seconds(frames: usize) -> f64 {
 /// The score of a [`Hit`]. `scsynth` looks at the tree after the whole bundle
 /// that asks for it, so each look comes a block before what frees the voice.
 fn hit_score(voice: &Voice, cut: Option<f64>, end: f64) -> Vec<u8> {
-    let start = voice_in_own_group(voice.engine, VOICE, GROUP, 0, voice.seed, voice.params);
+    let start = voice_in_own_group(
+        voice.engine,
+        VOICE,
+        GROUP,
+        0,
+        voice.seed,
+        GENERATOR,
+        voice.params,
+    );
     let group = [Arg::Int(GROUP), Arg::Int(0), Arg::Int(0)];
     let tree = message("/g_dumpTree", &[Arg::Int(GROUP), Arg::Int(0)]);
     let gate = message(
@@ -345,7 +360,15 @@ fn hit_score(voice: &Voice, cut: Option<f64>, end: f64) -> Vec<u8> {
 }
 
 fn score(voice: &Voice) -> Vec<u8> {
-    let start = start_voice(voice.engine, VOICE, GROUP, 0, voice.seed, voice.params);
+    let start = start_voice(
+        voice.engine,
+        VOICE,
+        GROUP,
+        0,
+        voice.seed,
+        GENERATOR,
+        voice.params,
+    );
     let mut score = [
         bundle(0.0, message("/d_recv", &[Arg::Blob(voice.synthdef)])),
         bundle(

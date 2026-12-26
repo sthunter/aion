@@ -650,7 +650,7 @@ fn broken_files_are_reported_while_the_last_good_version_plays() {
             "engines/hold.scd",
             HOLD.replace("DC.ar(amp)", "DC.ar(amp"),
             HOLD.to_owned(),
-            "engines/hold.scd:4: error: ",
+            "engines/hold.scd:5: error: ",
         ),
         (
             "aion.json",
@@ -729,7 +729,7 @@ fn a_broken_engine_does_not_hold_up_changes_of_the_pattern() {
     let found = problems(&error);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(
-        found[0].starts_with("engines/fresh.scd:4: error: "),
+        found[0].starts_with("engines/fresh.scd:5: error: "),
         "{found:?}"
     );
     save(

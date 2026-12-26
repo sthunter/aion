@@ -339,9 +339,10 @@ fn assert_json_safe(result: &Analysis) {
 
 #[test]
 fn exports_give_finite_results() {
-    let engine = r#"SynthDef(\hit, { |out = 0, amp = 0.5, seed = 0, gate = 1,
+    let engine = r#"SynthDef(\hit, { |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1,
 	freq = 440, noise = 0, right = 1|
 	var sig;
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	sig = SinOsc.ar(freq) + (WhiteNoise.ar * noise);
 	sig = sig * EnvGen.ar(Env.perc(0.001, 0.6), doneAction: 2);
