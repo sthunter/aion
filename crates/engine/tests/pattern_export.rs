@@ -482,6 +482,44 @@ fn a_file_name_that_differs_only_in_case_keeps_the_earlier_export() {
 }
 
 #[test]
+fn a_path_typed_in_another_case_is_named_as_the_file_on_disk() {
+    let dir = pattern_library("export default pattern({ bpm: 480 }, [sound('noise').play('x')])");
+    fs::create_dir(dir.path().join("patterns")).unwrap();
+    fs::write(
+        dir.path().join("patterns/first.js"),
+        "export default pattern({ bpm: 480 }, [sound('noise').play('x')])",
+    )
+    .unwrap();
+    // Only on a volume that ignores case does `First.js` name the same file.
+    if !dir.path().join("patterns/First.js").is_file() {
+        eprintln!("skipped: this volume tells the case of file names apart");
+        return;
+    }
+
+    let env = SearchEnv::from_process();
+    let export = |file: &str| export_pattern(dir.path(), &env, Path::new(file), ONCE);
+    // In a new library, then with the WAV already there.
+    let (bounced, _) = export("patterns/First.js").unwrap();
+    assert_eq!(bounced.path, "exports/first-pattern.wav");
+    let (bounced, _) = export("patterns/First.js").unwrap();
+    assert_eq!(bounced.path, "exports/first-pattern.wav");
+    let (bounced, _) = export("patterns/first.js").unwrap();
+    assert_eq!(bounced.path, "exports/first-pattern.wav");
+    assert_eq!(fs::read_dir(dir.path().join("exports")).unwrap().count(), 1);
+}
+
+#[test]
+fn a_symbolic_link_keeps_its_own_name() {
+    let dir = pattern_library("export default pattern({ bpm: 480 }, [sound('noise').play('x')])");
+    std::os::unix::fs::symlink("main.js", dir.path().join("Linked.js")).unwrap();
+
+    let env = SearchEnv::from_process();
+    let (bounced, _) = export_pattern(dir.path(), &env, Path::new("Linked.js"), ONCE).unwrap();
+    assert_eq!(bounced.path, "exports/Linked-pattern.wav");
+    assert!(dir.path().join("exports/Linked-pattern.wav").is_file());
+}
+
+#[test]
 fn a_silent_pattern_is_as_long_as_its_cycles() {
     let dir = pattern_library("export default pattern({ bpm: 480 }, [sound('noise').play('.')])");
     let (bounced, samples) = bounce(dir.path(), TWICE);

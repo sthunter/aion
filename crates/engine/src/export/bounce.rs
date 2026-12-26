@@ -5,6 +5,7 @@
 //! starts on its exact frame and no other voice changes what it renders.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -81,7 +82,11 @@ pub fn export_pattern(
         return Err(Error::new("no_pattern", message));
     };
 
-    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    // The name as it is spelled on disk, so that a path typed in another case
+    // gives the same WAV as the file itself does.
+    let on_disk = disk_name(root, file).unwrap_or_else(|| file.to_path_buf().into_os_string());
+    let name = Path::new(&on_disk).file_stem().unwrap_or_default();
+    let name = name.to_string_lossy();
     let file_name = format!("{name}-pattern.wav");
     let path = Path::new(DIRECTORY).join(&file_name);
     let unwritable = |message: String| {
@@ -241,6 +246,25 @@ pub fn export_pattern(
         warnings,
     };
     Ok((bounced, diagnostics))
+}
+
+/// The name of `file`, a path from the library root, as its directory lists
+/// it. An exact match wins, so that of two files whose names differ only in
+/// case, each keeps its own. A symbolic link is listed under its own name.
+fn disk_name(root: &Path, file: &Path) -> Option<OsString> {
+    let name = file.file_name()?;
+    let dir = root.join(file.parent().unwrap_or(Path::new("")));
+    let names: Vec<OsString> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.file_name()))
+        .collect();
+    if names.iter().any(|found| found == name) {
+        return Some(name.to_owned());
+    }
+    let wanted = name.to_string_lossy().to_lowercase();
+    names
+        .into_iter()
+        .find(|found| found.to_string_lossy().to_lowercase() == wanted)
 }
 
 /// Whether every engine of the pattern compiles and accepts its values.
