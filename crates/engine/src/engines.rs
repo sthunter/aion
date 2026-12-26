@@ -379,7 +379,19 @@ fn check_contract(description: Description, name: &str) -> Result<Specs, Vec<Str
         );
     }
     if has("voice") {
-        problems.extend(check_generator(&description.random));
+        // An engine from before `voice` was reserved can have a parameter of that
+        // name. It had to have a spec.
+        if description.specs.iter().any(|spec| spec == "voice") {
+            problems.push(
+                "metadata has a spec for \"voice\", but Aion sets voice itself, to another number \
+                 for each voice; if the engine has a parameter of that name, rename it and its \
+                 spec, otherwise remove the spec; then have voice = 0 in the arguments, only for \
+                 RandID.ir(voice); on a line before RandSeed.ir(1, seed);"
+                    .to_owned(),
+            );
+        } else {
+            problems.extend(check_generator(&description.random));
+        }
     }
 
     let mut specs = Specs::new();

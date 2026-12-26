@@ -186,7 +186,8 @@ An engine is `engines/<name>.scd`. `aion check` enforces these rules:
 - It calls `RandID.ir(voice)` and then `RandSeed.ir(1, seed)`, even if it has no
   noise. The first gives each voice that plays a random generator of its own, so
   that no other voice changes its noise. The second makes the noise the same
-  every time. It has no other `RandID`.
+  every time. It has no other `RandID`, and no spec for `voice`: a parameter of
+  the engine itself needs another name.
 - It writes stereo audio with `Out.ar(out, ...)`.
 - Each other control has a single number as its default and a spec in
   `metadata: (specs: (...))`, written `[min, max, warp, step, default, units]`.

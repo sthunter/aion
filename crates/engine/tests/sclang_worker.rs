@@ -245,6 +245,41 @@ fn an_engine_without_the_voice_control_is_refused_even_if_it_is_cached() {
 }
 
 #[test]
+fn an_engine_with_a_parameter_called_voice_is_told_to_rename_it() {
+    let expected = "metadata has a spec for \"voice\", but Aion sets voice itself, to another \
+         number for each voice; if the engine has a parameter of that name, rename it and its \
+         spec, otherwise remove the spec; then have voice = 0 in the arguments, only for \
+         RandID.ir(voice); on a line before RandSeed.ir(1, seed);";
+    // It kept the contract until Aion took the name.
+    let old = broken(" voice = 0,", " voice = 2,")
+        .replace("\tRandID.ir(voice);\n", "")
+        .replace("LPF.ar(sig, tone)", "LPF.ar(sig, tone * voice)")
+        .replace("tone: \\freq", "tone: \\freq, voice: [1, 5]");
+    let with_id = old.replace("\tRandSeed", "\tRandID.ir(voice);\n\tRandSeed");
+    let named = old
+        .replace(" voice = 2,", "")
+        .replace("tone * voice", "tone * \\voice.kr(2, spec: [1, 5])")
+        .replace(", voice: [1, 5]", "");
+    for source in [&old, &with_id, &named] {
+        let messages: Vec<_> = problems(source).into_iter().map(|d| d.message).collect();
+        assert_eq!(messages, [expected], "{source}");
+    }
+
+    // Does what the message says.
+    let renamed = with_id
+        .replace(" voice = 2,", " voice = 0, voicing = 2,")
+        .replace("tone * voice", "tone * voicing")
+        .replace("voice: [1, 5]", "voicing: [1, 5]");
+    let unused = broken("tone: \\freq", "tone: \\freq, voice: [0, 1]");
+    assert_problem(&unused, Some(3), expected);
+    for source in [&renamed, &unused.replace(", voice: [0, 1]", "")] {
+        let dir = library(&[("engines/noise.scd", source)]);
+        let build = compiler(dir.path()).build().unwrap();
+        assert_eq!(build.diagnostics, [], "{source}");
+    }
+}
+
+#[test]
 fn a_second_changed_engine_uses_the_same_sclang() {
     let dir = library(&[("engines/noise.scd", NOISE)]);
     let mut compiler = compiler(dir.path());
