@@ -1,10 +1,12 @@
 // Kick: a sine wave whose pitch drops fast, with a short click at the front.
 (
-SynthDef(\kick, { |out = 0, amp = 0.8, seed = 0, gate = 1,
+SynthDef(\kick, { |out = 0, amp = 0.8, seed = 0, voice = 0, gate = 1,
 	freq = 50, sweep = 3, sweepTime = 0.05, decay = 0.4, click = 0.2, drive = 1.5|
 	var pitch, body, tick, sig;
 
-	// Makes the noise below the same every time for the same seed.
+	// Gives this voice noise of its own, whatever else plays, and makes it the
+	// same every time for the same seed.
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 
 	// 1. Pitch envelope: starts high and falls to freq. This fall is the "punch".

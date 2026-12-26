@@ -27,21 +27,24 @@ use tempfile::TempDir;
 
 /// Plays the constant `amp` until its gate goes to 0, so that the level on the
 /// bus tells how many voices there are.
-pub const HOLD: &str = r#"SynthDef(\hold, { |out = 0, amp = 0.1, seed = 0, gate = 1, id = 0|
+pub const HOLD: &str = r#"SynthDef(\hold, { |out = 0, amp = 0.1, seed = 0, voice = 0, gate = 1, id = 0|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, DC.ar(amp) * EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2) ! 2);
 }, metadata: (specs: (id: [0, 1000])))
 "#;
 
 /// The same, but it ignores its gate.
-pub const DEAF: &str = r#"SynthDef(\deaf, { |out = 0, amp = 0.1, seed = 0, gate = 1|
+pub const DEAF: &str = r#"SynthDef(\deaf, { |out = 0, amp = 0.1, seed = 0, voice = 0, gate = 1|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, DC.ar(amp) ! 2);
 })
 "#;
 
 /// A tone that ends by itself.
-pub const BLIP: &str = r#"SynthDef(\blip, { |out = 0, amp = 0.1, seed = 0, gate = 1, length = 0.2|
+pub const BLIP: &str = r#"SynthDef(\blip, { |out = 0, amp = 0.1, seed = 0, voice = 0, gate = 1, length = 0.2|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Line.kr(0, 1, length, doneAction: 2);
 	Out.ar(out, SinOsc.ar(1000, 0, amp) * EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2) ! 2);
@@ -49,7 +52,8 @@ pub const BLIP: &str = r#"SynthDef(\blip, { |out = 0, amp = 0.1, seed = 0, gate 
 "#;
 
 /// Records the bus of the voices for as long as the buffer lasts.
-pub const PROBE: &str = r#"SynthDef(\probe, { |out = 0, amp = 0, seed = 0, gate = 1, voices = 0|
+pub const PROBE: &str = r#"SynthDef(\probe, { |out = 0, amp = 0, seed = 0, voice = 0, gate = 1, voices = 0|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	RecordBuf.ar(In.ar(voices, 2), 0, loop: 0, doneAction: 2);
 	Out.ar(out, Silent.ar ! 2);

@@ -1,10 +1,12 @@
 // Snare: two low tones for the drum head, and filtered noise for the wires.
 (
-SynthDef(\snare, { |out = 0, amp = 0.7, seed = 0, gate = 1,
+SynthDef(\snare, { |out = 0, amp = 0.7, seed = 0, voice = 0, gate = 1,
 	freq = 180, decay = 0.25, snares = 0.6, lowCut = 1500, highCut = 9000|
 	var head, wires, sig;
 
-	// Makes the noise below the same every time for the same seed.
+	// Gives this voice noise of its own, whatever else plays, and makes it the
+	// same every time for the same seed.
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 
 	// 1. Head: two sines that are not in tune with each other, like a drum skin.

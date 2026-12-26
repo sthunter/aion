@@ -181,9 +181,12 @@ not claim to know how a sound sounds.
 An engine is `engines/<name>.scd`. `aion check` enforces these rules:
 
 - The file's last expression is a `SynthDef` called `<name>`.
-- It has the controls `out`, `amp`, `seed` and `gate`. Aion sets `out`, `seed`
-  and `gate`; sounds set `amp` and the other parameters.
-- It seeds its randomness with `RandSeed.ir(1, seed)`, even if it has no noise.
+- It has the controls `out`, `amp`, `seed`, `voice` and `gate`. Aion sets all of
+  them but `amp`; sounds set `amp` and the other parameters.
+- It calls `RandID.ir(voice)` and then `RandSeed.ir(1, seed)`, even if it has no
+  noise. The first gives each voice that plays a random generator of its own, so
+  that no other voice changes its noise. The second makes the noise the same
+  every time. It has no other `RandID`.
 - It writes stereo audio with `Out.ar(out, ...)`.
 - Each other control has a single number as its default and a spec in
   `metadata: (specs: (...))`, written `[min, max, warp, step, default, units]`.
@@ -193,6 +196,8 @@ An engine is `engines/<name>.scd`. `aion check` enforces these rules:
 
 Keep these too, though `aion check` cannot test them:
 
+- Give `voice` the default 0, and put `RandID.ir` and `RandSeed.ir` before any
+  noise.
 - When `gate` goes to 0, fade out in 5 ms and free the voice:
   `EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2)`.
 - End without the gate as well: some envelope has `doneAction: 2`, and it is the
@@ -219,11 +224,13 @@ A complete example, to be saved as `engines/tom.scd`:
 ```supercollider
 // Tom: a tone that bends down a little, with some noise for the skin.
 (
-SynthDef(\tom, { |out = 0, amp = 0.7, seed = 0, gate = 1,
+SynthDef(\tom, { |out = 0, amp = 0.7, seed = 0, voice = 0, gate = 1,
 	freq = 110, bend = 0.5, decay = 0.35, skin = 0.15|
 	var pitch, tone, hiss, sig;
 
-	// Makes the noise below the same every time for the same seed.
+	// Gives this voice noise of its own, whatever else plays, and makes it the
+	// same every time for the same seed.
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 
 	// 1. Pitch envelope: starts a bit above freq and settles, like a struck skin.

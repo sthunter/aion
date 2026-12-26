@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.5, seed = 0, gate = 1, freq = 440|
+const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1, freq = 440|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, SinOsc.ar(freq, 0, amp * Linen.kr(gate, 0, 1, 0.005, 2)) ! 2);
 }, metadata: (specs: (freq: [20, 2000, \exp, 0, 440, "Hz"])))

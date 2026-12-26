@@ -17,8 +17,9 @@ use tempfile::TempDir;
 /// An engine that keeps the contract. Tests break one part of it at a time.
 const NOISE: &str = r#"// A burst of filtered noise.
 (
-SynthDef(\noise, { |out = 0, amp = 0.5, seed = 0, gate = 1, decay = 0.4, tone = 800|
+SynthDef(\noise, { |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1, decay = 0.4, tone = 800|
 	var sig;
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	sig = WhiteNoise.ar * EnvGen.kr(Env.perc(0.001, decay), doneAction: 2);
 	sig = LPF.ar(sig, tone) * \drive.kr(0.3, spec: [0, 1, -4]);
@@ -189,6 +190,60 @@ fn a_damaged_cache_is_compiled_again() {
     }
 }
 
+/// How the cache hashes, see `key` in `src/engines/cache.rs`.
+fn cache_key(parts: &[&[u8]]) -> String {
+    let hash = parts.iter().fold(0xcbf2_9ce4_8422_2325, |hash, part| {
+        let length = (part.len() as u64).to_le_bytes();
+        length.iter().chain(*part).fold(hash, |hash: u64, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    });
+    format!("{hash:016x}")
+}
+
+#[test]
+fn an_engine_without_the_voice_control_is_refused_even_if_it_is_cached() {
+    let old = broken(" voice = 0,", "").replace("\tRandID.ir(voice);\n", "");
+    let dir = library(&[("engines/noise.scd", NOISE)]);
+    compiler(dir.path()).build().unwrap();
+    let synthdef = fs::read(dir.path().join(".cache/noise.scsyndef")).unwrap();
+    let path = dir.path().join(".cache/noise.specs.json");
+    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored["synthdef"], cache_key(&[&synthdef]));
+
+    // As if it had passed the check of a version with other rules, whose key did
+    // not cover them.
+    let key = cache_key(&[
+        env!("CARGO_PKG_VERSION").as_bytes(),
+        include_bytes!("../src/sclang/compile.scd"),
+        b"test",
+        old.as_bytes(),
+    ]);
+    stored["key"] = key.into();
+    fs::write(&path, stored.to_string()).unwrap();
+    write(dir.path(), "engines/noise.scd", &old);
+    let build = compiler(dir.path()).build().unwrap();
+    assert_eq!(statuses(&build), [("noise", Status::Failed)]);
+    let messages: Vec<_> = build.diagnostics.iter().map(|d| &d.message[..]).collect();
+    assert_eq!(
+        messages,
+        [
+            "there is no control \"voice\", which keeps the noise of overlapping voices apart; add \
+             voice = 0 to the arguments, and RandID.ir(voice); on a line before \
+             RandSeed.ir(1, seed);"
+        ]
+    );
+
+    // Does what the message says.
+    let updated = old.replace("|out = 0,", "|voice = 0, out = 0,").replace(
+        "\tRandSeed.ir(1, seed);",
+        "\tRandID.ir(voice);\n\tRandSeed.ir(1, seed);",
+    );
+    write(dir.path(), "engines/noise.scd", &updated);
+    let build = compiler(dir.path()).build().unwrap();
+    assert_eq!(build.diagnostics, []);
+}
+
 #[test]
 fn a_second_changed_engine_uses_the_same_sclang() {
     let dir = library(&[("engines/noise.scd", NOISE)]);
@@ -343,14 +398,14 @@ fn a_syntax_error_reports_its_line_and_keeps_the_cache() {
     let files = cache(dir.path());
 
     for (from, to, line, message) in [
-        ("sig = WhiteNoise", "sig = = WhiteNoise", 6, "syntax error"),
+        ("sig = WhiteNoise", "sig = = WhiteNoise", 7, "syntax error"),
         (
             "LPF.ar(sig, tone)",
             "LPF.ar(sig, tune)",
-            7,
+            8,
             "Variable 'tune' not defined",
         ),
-        ("LPF.ar", "LFP.ar", 7, "Class LFP not defined"),
+        ("LPF.ar", "LFP.ar", 8, "Class LFP not defined"),
     ] {
         write(dir.path(), "engines/noise.scd", &broken(from, to));
         let build = compiler.build().unwrap();
@@ -389,7 +444,7 @@ fn error_lines_do_not_depend_on_line_ends() {
         ),
         (after(broken("tone: \\freq", "")), "has no spec"),
     ] {
-        let expected = if message == "has no spec" { 7 } else { 11 };
+        let expected = if message == "has no spec" { 7 } else { 12 };
         for end in ["\n", "\r\n", "\r"] {
             assert_problem(&source.replace('\n', end), Some(expected), message);
         }
@@ -472,7 +527,7 @@ fn every_usable_warp_is_stored() {
 fn errors_while_building_the_synthdef_are_reported() {
     assert_problem(
         &broken("LPF.ar(sig, tone)", "LPF.ar(sig, tone.dubble)"),
-        Some(7),
+        Some(8),
         "message 'dubble' not understood by an instance of OutputProxy",
     );
     assert_problem(
@@ -527,6 +582,42 @@ fn each_part_of_the_contract_is_checked() {
             "RandSeed.ir(0, seed)",
             "seed control does not feed RandSeed.ir",
         ),
+        (
+            "RandID.ir(voice);",
+            "",
+            "voice control does not feed RandID.ir",
+        ),
+        (
+            "RandID.ir(voice)",
+            "RandID.ir(5)",
+            "a RandID that is not RandID.ir(voice)",
+        ),
+        // Voices 64 apart would share a generator.
+        (
+            "RandID.ir(voice)",
+            "RandID.ir(voice % 64)",
+            "a RandID that is not RandID.ir(voice)",
+        ),
+        (
+            "RandID.ir(voice)",
+            "RandID.kr(voice)",
+            "a RandID that is not RandID.ir(voice)",
+        ),
+        (
+            "RandID.ir(voice);",
+            "RandID.ir(voice); RandID.ir(5);",
+            "a RandID that is not RandID.ir(voice)",
+        ),
+        (
+            "RandID.ir(voice);\n\tRandSeed.ir(1, seed);",
+            "RandSeed.ir(1, seed);\n\tRandID.ir(voice);",
+            "RandID.ir comes after RandSeed.ir",
+        ),
+        (
+            "RandID.ir(voice);",
+            "RandSeed.ir(1, 5); RandID.ir(voice);",
+            "RandID.ir comes after RandSeed.ir",
+        ),
         ("gate = 1", "gait = 1", "there is no control \"gate\""),
         ("tone: \\freq", "", "control \"tone\" has no spec"),
         ("tone: \\freq", "tone: \\nope", "control \"tone\""),
@@ -571,7 +662,7 @@ fn each_part_of_the_contract_is_checked() {
         );
     }
 
-    for control in ["out", "amp", "seed"] {
+    for control in ["out", "amp", "seed", "voice"] {
         let source = broken(&format!("{control} = 0"), &format!("other_{control} = 0")).replacen(
             "var sig;",
             &format!("var sig, {control} = 0;"),
@@ -597,9 +688,9 @@ fn equivalent_ways_to_keep_the_contract_are_accepted() {
             "var sig;",
             "var sig, loopback = LocalIn.ar(1); LocalOut.ar(loopback);",
         ),
-        broken("seed = 0, gate = 1,", "").replace(
+        broken("seed = 0, voice = 0, gate = 1,", "").replace(
             "var sig;",
-            "var sig, seed = \\seed.ir(0), gate = \\gate.kr(1, 0.1);",
+            "var sig, seed = \\seed.ir(0), voice = \\voice.kr(0), gate = \\gate.kr(1, 0.1);",
         ),
     ] {
         let dir = library(&[("engines/noise.scd", &source)]);
@@ -709,7 +800,7 @@ export const high = sound("noise", {
 })
 export const steps = [0.1, 9].map((decay) =>
   sound("noise", { decay }))
-export const own = sound("noise", { seed: 3, gate: 1 })
+export const own = sound("noise", { seed: 3, gate: 1, voice: 1 })
 export const edges = sound("noise", { decay: 2, drive: 0, amp: 1 })
 "#,
         ),
@@ -732,6 +823,7 @@ export default pattern({ bpm: 120 }, [
             r#"sounds.js:3: error: high: decay is 3, outside the range of 0.05 to 2 in engine "noise""#,
             "sounds.js:9: error: own: gate is not a parameter; Aion sets it",
             "sounds.js:9: error: own: seed is not a parameter; set it in the options",
+            "sounds.js:9: error: own: voice is not a parameter; Aion sets it",
             r#"sounds.js:1: error: typo: there is no engine "nose"; engines/ has noise"#,
             r#"sounds.js:2: error: unknown: engine "noise" has no parameter "decya"; it has amp, decay, drive, tone"#,
             "sounds.js:8: error: steps-2: decay is 9, outside",

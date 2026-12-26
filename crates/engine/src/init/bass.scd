@@ -1,11 +1,13 @@
 // Bass: a bright saw wave and a sub-octave, shaped by a closing filter.
 (
-SynthDef(\bass, { |out = 0, amp = 0.6, seed = 0, gate = 1,
+SynthDef(\bass, { |out = 0, amp = 0.6, seed = 0, voice = 0, gate = 1,
 	freq = 55, sub = 0.5, cutoff = 200, envAmount = 3, res = 0.4, decay = 0.5,
 	drive = 1.5|
 	var saw, low, sweep, sig;
 
-	// Every engine seeds its randomness, though this one uses no noise yet.
+	// Every engine gives its voice randomness of its own and seeds it, though
+	// this one uses no noise yet.
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 
 	// 1. Saw oscillator: every harmonic, the raw material for the filter.

@@ -28,7 +28,7 @@ use tempfile::TempDir;
 /// A sine at the level `amp` plus the constant `dc`, for `length` seconds. The
 /// right channel is `right` times the left one.
 /// From 0.5 to 0.6 seconds, `fault` replaces it with something harmful.
-const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.3, seed = 0, gate = 1,
+const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.3, seed = 0, voice = 0, gate = 1,
 	freq = 440, dc = 0, fault = 0, length = 2, right = 1|
 	var time = Line.ar(0, length, length, doneAction: 2);
 	var sig = SinOsc.ar(freq, 0, amp) + dc;
@@ -43,6 +43,7 @@ const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.3, seed = 0, gate = 1,
 		LFNoise0.ar(4000) * 1e10
 	];
 	var during = (time >= 0.5) * (time < 0.6);
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, Select.ar(during * fault, faults) * [1, right]);
 }, metadata: (specs: (
@@ -55,7 +56,8 @@ const FAULTS: usize = 6;
 
 /// Records the hardware output and the bus that voices play to, for as long as
 /// the buffer lasts.
-const PROBE: &str = r#"SynthDef(\probe, { |out = 0, amp = 0, seed = 0, gate = 1, voices = 0|
+const PROBE: &str = r#"SynthDef(\probe, { |out = 0, amp = 0, seed = 0, voice = 0, gate = 1, voices = 0|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	RecordBuf.ar(In.ar(0, 2) ++ In.ar(voices, 2), 0, loop: 0, doneAction: 2);
 	Out.ar(out, Silent.ar ! 2);
@@ -63,7 +65,8 @@ const PROBE: &str = r#"SynthDef(\probe, { |out = 0, amp = 0, seed = 0, gate = 1,
 "#;
 
 /// When it ends, it frees the group that it is in and everything else there.
-const GREEDY: &str = r#"SynthDef(\greedy, { |out = 0, amp = 0, seed = 0, gate = 1|
+const GREEDY: &str = r#"SynthDef(\greedy, { |out = 0, amp = 0, seed = 0, voice = 0, gate = 1|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Line.kr(0, 1, 0.1, doneAction: 14);
 	Out.ar(out, SinOsc.ar(440, 0, amp) ! 2);
@@ -72,12 +75,22 @@ const GREEDY: &str = r#"SynthDef(\greedy, { |out = 0, amp = 0, seed = 0, gate = 
 
 /// A tone and a comb of it 200 seconds long, which takes 64 MB of real-time
 /// memory. It ends after `length` seconds.
-const LONG: &str = r#"SynthDef(\long, { |out = 0, amp = 0.3, seed = 0, gate = 1, length = 1|
+const LONG: &str = r#"SynthDef(\long, { |out = 0, amp = 0.3, seed = 0, voice = 0, gate = 1, length = 1|
 	var sig = SinOsc.ar(440, 0, amp);
 	Line.kr(0, 1, length, doneAction: 2);
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, (sig + CombN.ar(sig, 200, 200, 1)) ! 2);
 }, metadata: (specs: (amp: [0, 1], length: [0.1, 60])))
+"#;
+
+/// White noise for `length` seconds.
+const HISS: &str = r#"SynthDef(\hiss, { |out = 0, amp = 0.3, seed = 0, voice = 0, gate = 1, length = 0.25|
+	RandID.ir(voice);
+	RandSeed.ir(1, seed);
+	Line.kr(0, 1, length, doneAction: 2);
+	Out.ar(out, WhiteNoise.ar(amp) * EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2) ! 2);
+}, metadata: (specs: (length: [0.01, 60])))
 "#;
 
 const RATE: usize = 48000;
@@ -96,6 +109,7 @@ struct Defs {
     probe: Vec<u8>,
     greedy: Vec<u8>,
     long: Vec<u8>,
+    hiss: Vec<u8>,
     /// For the files of a test.
     dir: TempDir,
 }
@@ -107,6 +121,7 @@ fn defs() -> Defs {
     fs::write(dir.path().join("engines/probe.scd"), PROBE).unwrap();
     fs::write(dir.path().join("engines/greedy.scd"), GREEDY).unwrap();
     fs::write(dir.path().join("engines/long.scd"), LONG).unwrap();
+    fs::write(dir.path().join("engines/hiss.scd"), HISS).unwrap();
     let build = Compiler::new(dir.path(), &installation(), Limits::default()).build();
     assert_eq!(build.unwrap().diagnostics, []);
     let compiled = |name: &str| fs::read(dir.path().join(".cache").join(name)).unwrap();
@@ -115,6 +130,7 @@ fn defs() -> Defs {
         probe: compiled("probe.scsyndef"),
         greedy: compiled("greedy.scsyndef"),
         long: compiled("long.scsyndef"),
+        hiss: compiled("hiss.scsyndef"),
         dir,
     }
 }
@@ -406,9 +422,17 @@ fn assert_no_problems(live: Live, events: &Receiver<Event>) {
     assert_eq!(rest, []);
 }
 
+/// The node ID of [`PROBE`].
+const PROBE_ID: i32 = 900;
+
 /// Records half a second of the hardware output and of the voices, as another
 /// client of the server.
 fn record(live: &Live, defs: &Defs) -> [Vec<f32>; 2] {
+    record_while(live, defs, || {})
+}
+
+/// Like [`record`], and calls `play` once the recording runs.
+fn record_while(live: &Live, defs: &Defs, play: impl FnOnce()) -> [Vec<f32>; 2] {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     socket
         .connect((Ipv4Addr::LOCALHOST, live.port().unwrap()))
@@ -425,7 +449,9 @@ fn record(live: &Live, defs: &Defs) -> [Vec<f32>; 2] {
             let size = socket.recv(&mut packet).expect(address);
             let reply = parse(&packet[..size]).unwrap();
             assert_ne!(reply.address, "/fail", "{reply:?}");
-            if reply.address == address {
+            // Voices start and end as well.
+            let other = address.starts_with("/n_") && reply.args[0].int() != Some(PROBE_ID);
+            if reply.address == address && !other {
                 return;
             }
         }
@@ -438,7 +464,7 @@ fn record(live: &Live, defs: &Defs) -> [Vec<f32>; 2] {
     wait("/done");
     let probe = [
         Arg::Text("probe"),
-        Arg::Int(900),
+        Arg::Int(PROBE_ID),
         // After everything else, so also after the master synth.
         Arg::Int(1),
         Arg::Int(0),
@@ -448,6 +474,8 @@ fn record(live: &Live, defs: &Defs) -> [Vec<f32>; 2] {
         Arg::Int(bus::VOICE_BUS),
     ];
     send("/s_new", &probe);
+    wait("/n_go");
+    play();
     // The recording ends with the probe.
     wait("/n_end");
     let path = defs.dir.path().join("recorded.wav");
@@ -604,6 +632,71 @@ fn voices_with_a_200_second_delay_play_without_running_out_of_memory() {
     assert_no_problems(live, &events);
 }
 
+/// The value of a control of a voice that sounds now.
+fn control(live: &Live, voice: i32, name: &str) -> f64 {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket
+        .connect((Ipv4Addr::LOCALHOST, live.port().unwrap()))
+        .unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let ask = [Arg::Int(voice), Arg::Text(name)];
+    socket.send(&message("/s_get", &ask)).unwrap();
+    let mut packet = [0; 4096];
+    let size = socket.recv(&mut packet).unwrap();
+    let reply = parse(&packet[..size]).unwrap();
+    assert_eq!(reply.address, "/n_set", "{reply:?}");
+    reply.args[2].number().unwrap()
+}
+
+#[test]
+fn a_live_voice_keeps_its_noise_while_others_start() {
+    let defs = defs();
+    let (live, events) = boot(&defs);
+    live.load("hiss", &defs.hiss).unwrap();
+    let silent = |length| params(&[("amp", 0.0), ("length", length)]);
+    let started = |voice| expect(&events, |e| (*e == Event::Started(voice)).then_some(()));
+
+    let numbers = [(); 3].map(|()| {
+        // A sound cannot choose the number.
+        let held = params(&[("amp", 0.0), ("length", 60.0), ("voice", 9.0)]);
+        let voice = live.play("hiss", &held, 0).unwrap();
+        started(voice);
+        control(&live, voice, "voice")
+    });
+    assert_eq!(numbers, [0.0, 1.0, 2.0]);
+
+    // From here on, the numbers are above the 64 generators that scsynth has by
+    // default. It ignores a higher one, so the voices would share a generator.
+    for _ in 0..100 {
+        live.play("hiss", &silent(0.01), 0).unwrap();
+    }
+    expect_voices(&live, 3);
+
+    let noise = |others: usize| {
+        let mut last = None;
+        let [_, voices] = record_while(&live, &defs, || {
+            live.play("hiss", &Params::new(), 5).unwrap();
+            for _ in 0..others {
+                std::thread::sleep(Duration::from_millis(20));
+                last = live.play("hiss", &silent(0.25), 5);
+            }
+        });
+        if let Some(last) = last {
+            started(last);
+        }
+        let start = voices.iter().position(|x| *x != 0.0).unwrap();
+        // The voice is 0.25 seconds long.
+        voices[start..][..2 * RATE / 5].to_vec()
+    };
+    let alone = noise(0);
+    assert!(peak(&alone) > 0.29, "{}", peak(&alone));
+    assert!(noise(0) == alone);
+    assert!(noise(4) == alone);
+    assert_no_problems(live, &events);
+}
+
 #[test]
 fn voices_leave_nothing_behind() {
     let defs = defs();
@@ -705,7 +798,7 @@ fn the_command_line_sets_the_rate_channels_and_device() {
     };
     let has = |arguments: &[String], pair: [&str; 2]| arguments.windows(2).any(|w| w == pair);
     let given = started(Some("My Headphones"));
-    for pair in [["-i", "0"], ["-o", "2"], ["-S", "48000"]] {
+    for pair in [["-i", "0"], ["-o", "2"], ["-S", "48000"], ["-r", "8192"]] {
         assert!(has(&given, pair), "{given:?}");
     }
     assert!(given.ends_with(&["-H".to_owned(), "My Headphones".to_owned()]));

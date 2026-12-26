@@ -17,8 +17,9 @@ use coremidi::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.2, seed = 0, gate = 1, freq = 440|
+const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.2, seed = 0, voice = 0, gate = 1, freq = 440|
 	var sig = SinOsc.ar(freq, 0, amp) * EnvGen.ar(Env.perc(0.001, 0.1), doneAction: 2);
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, sig * EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2) ! 2);
 }, metadata: (specs: (freq: [20, 2000, \exp, 0, 440, "Hz"])))

@@ -20,8 +20,9 @@ use common::{CONFIG, RATE, Session, request, unpack};
 use tempfile::TempDir;
 
 /// A constant `amp` for exactly `frames` frames, unless its gate goes to 0.
-const BEEP: &str = r#"SynthDef(\beep, { |out = 0, amp = 0.1, seed = 0, gate = 1, frames = 4800|
+const BEEP: &str = r#"SynthDef(\beep, { |out = 0, amp = 0.1, seed = 0, voice = 0, gate = 1, frames = 4800|
 	var sig = DC.ar(amp) * (Sweep.ar(0, SampleRate.ir) < (frames - 0.5));
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Line.kr(0, 1, (frames + 128) / SampleRate.ir, doneAction: 2);
 	Out.ar(out, sig * EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2) ! 2);
@@ -29,21 +30,24 @@ const BEEP: &str = r#"SynthDef(\beep, { |out = 0, amp = 0.1, seed = 0, gate = 1,
 "#;
 
 /// Noise that ends by itself.
-const NOISE: &str = r#"SynthDef(\noise, { |out = 0, amp = 0.5, seed = 0, gate = 1|
+const NOISE: &str = r#"SynthDef(\noise, { |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, WhiteNoise.ar(amp) * EnvGen.ar(Env.perc(0, 0.05), doneAction: 2) ! 2);
 })
 "#;
 
 /// Never ends, and its limiter must not crash `scsynth` at the end.
-const DRONE: &str = r#"SynthDef(\drone, { |out = 0, amp = 0.3, seed = 0, gate = 1|
+const DRONE: &str = r#"SynthDef(\drone, { |out = 0, amp = 0.3, seed = 0, voice = 0, gate = 1|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, Limiter.ar(SinOsc.ar(440, 0, amp), 0.9) * EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2) ! 2);
 })
 "#;
 
 /// Frees its group when it ends.
-const GROUPED: &str = r#"SynthDef(\grouped, { |out = 0, amp = 0.3, seed = 0, gate = 1|
+const GROUPED: &str = r#"SynthDef(\grouped, { |out = 0, amp = 0.3, seed = 0, voice = 0, gate = 1|
+	RandID.ir(voice);
 	RandSeed.ir(1, seed);
 	Out.ar(out, SinOsc.ar(440, 0, amp) * EnvGen.ar(Env.perc(0.001, 0.05), doneAction: 14) ! 2);
 })
@@ -410,7 +414,8 @@ fn a_pattern_that_cannot_be_exported_writes_nothing() {
         let dir = pattern_library(js);
         fs::write(
             dir.path().join("engines/nan.scd"),
-            r#"SynthDef(\nan, { |out = 0, amp = 0.5, seed = 0, gate = 1, by = 0|
+            r#"SynthDef(\nan, { |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1, by = 0|
+                RandID.ir(voice);
                 RandSeed.ir(1, seed);
                 Out.ar(out, DC.ar(0) / K2A.ar(by) * EnvGen.ar(Env.perc(0, 0.1), doneAction: 2) ! 2);
             }, metadata: (specs: (by: [0, 1])))
@@ -536,7 +541,8 @@ fn an_attack_on_the_first_frame_is_kept() {
             "export default pattern({ bpm: 120 }, [sound('click').play('x...............')])",
         );
         let source = format!(
-            r#"SynthDef(\click, {{ |out = 0, amp = 0.5, seed = 0, gate = 1|
+            r#"SynthDef(\click, {{ |out = 0, amp = 0.5, seed = 0, voice = 0, gate = 1|
+                RandID.ir(voice);
                 RandSeed.ir(1, seed);
                 Out.ar(out, (Impulse.ar(0, 0, amp)
                     + (SinOsc.ar(200, 0, {tone}) * EnvGen.ar(Env.perc(0, 0.1), doneAction: 2))

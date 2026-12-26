@@ -89,12 +89,23 @@
 					\to_out, isControl.(def, ugen.inputs[0], \out)
 				])
 			}),
-			\seeded, def.children.any { |ugen|
-				ugen.isKindOf(RandSeed) and: { ugen.rate == \scalar }
-				// It sets the seed only when its trigger is above 0.
-				and: { ugen.inputs[0].isNumber.not or: { ugen.inputs[0] > 0 } }
-				and: { dependsOn.(def, ugen.inputs[1], \seed) }
-			}
+			// The children are in the order in which they run.
+			\random, list.(def.children.select { |ugen|
+				ugen.isKindOf(RandID) or: { ugen.isKindOf(RandSeed) }
+			}.collect { |ugen|
+				object.([
+					\class, quote.(ugen.class.name),
+					\fed, ugen.rate == \scalar and: {
+						if (ugen.isKindOf(RandID)) {
+							isControl.(def, ugen.inputs[0], \voice)
+						} {
+							// It sets the seed only when its trigger is above 0.
+							(ugen.inputs[0].isNumber.not or: { ugen.inputs[0] > 0 })
+							and: { dependsOn.(def, ugen.inputs[1], \seed) }
+						}
+					}
+				])
+			})
 		])
 	};
 

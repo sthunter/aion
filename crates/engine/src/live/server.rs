@@ -143,6 +143,7 @@ impl Server {
             .args(["-u", &port.to_string(), "-B", "127.0.0.1"])
             .args(["-i", "0", "-o", "2", "-S", &RATE.to_string()])
             .args(["-m", MEMORY_KB])
+            .args(["-r", &bus::GENERATORS.to_string()])
             // Clip at full scale whatever else goes wrong.
             .args(["-s", "1"])
             // Load no SynthDefs that the user keeps for other work, and do not

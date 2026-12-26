@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::diagnostic::Diagnostic;
 use crate::report::Error;
 use crate::sclang::{
-    COMPILE, Control, Description, GivenSpec, Limits, Lost, Number, Reply, SpecFields, Worker,
+    COMPILE, Control, Description, GivenSpec, Limits, Lost, Number, RandomClass, RandomUgen, Reply,
+    SpecFields, Worker,
 };
 use crate::supercollider::Installation;
 use cache::Cache;
@@ -29,7 +30,11 @@ pub const CACHE_DIRECTORY: &str = ".cache";
 const WARPS: [&str; 6] = ["lin", "exp", "amp", "db", "sin", "cos"];
 
 /// Controls that Aion sets itself, so sounds cannot.
-pub const RESERVED: [&str; 3] = ["out", "seed", "gate"];
+pub const RESERVED: [&str; 4] = ["out", "seed", "voice", "gate"];
+
+/// The rules that a compiled engine in the cache was checked against. It is this
+/// whole file, so that no change to them can be forgotten.
+const RULES: &str = include_str!("engines.rs");
 
 /// How often to start over when the file changes while it compiles.
 const ATTEMPTS: u32 = 5;
@@ -204,6 +209,7 @@ impl Compiler {
             let key = cache::key(&[
                 env!("CARGO_PKG_VERSION").as_bytes(),
                 COMPILE.as_bytes(),
+                RULES.as_bytes(),
                 self.sclang_version.as_bytes(),
                 &source,
             ]);
@@ -350,6 +356,11 @@ fn check_contract(description: Description, name: &str) -> Result<Specs, Vec<Str
         ("out", "the bus to play to"),
         ("amp", "the level of a sound"),
         ("seed", "the seed for RandSeed.ir"),
+        (
+            "voice",
+            "which keeps the noise of overlapping voices apart; add voice = 0 to the arguments, \
+             and RandID.ir(voice); on a line before RandSeed.ir(1, seed);",
+        ),
         ("gate", "which ends a sound when it goes to 0"),
     ] {
         if !has(control) {
@@ -359,12 +370,16 @@ fn check_contract(description: Description, name: &str) -> Result<Specs, Vec<Str
     if has("out") {
         check_outputs(&description, &mut problems);
     }
-    if has("seed") && !description.seeded {
+    let mut random = description.random.iter();
+    if has("seed") && !random.any(|ugen| ugen.class == RandomClass::RandSeed && ugen.fed) {
         problems.push(
             "the seed control does not feed RandSeed.ir, so noise would differ each time; add \
              RandSeed.ir(1, seed)"
                 .to_owned(),
         );
+    }
+    if has("voice") {
+        problems.extend(check_generator(&description.random));
     }
 
     let mut specs = Specs::new();
@@ -390,6 +405,32 @@ fn check_contract(description: Description, name: &str) -> Result<Specs, Vec<Str
     } else {
         Err(problems)
     }
+}
+
+/// What is wrong with how an engine that has the `voice` control chooses its
+/// random generator.
+fn check_generator(random: &[RandomUgen]) -> Option<String> {
+    let is_id = |ugen: &RandomUgen| ugen.class == RandomClass::RandID;
+    let Some(last) = random.iter().rposition(is_id) else {
+        return Some(
+            "the voice control does not feed RandID.ir, so overlapping voices would change each \
+             other's noise; add RandID.ir(voice); on a line before RandSeed.ir(1, seed);"
+                .to_owned(),
+        );
+    };
+    if random.iter().any(|ugen| is_id(ugen) && !ugen.fed) {
+        return Some(
+            "there is a RandID that is not RandID.ir(voice), so this could change the noise of \
+             other voices; have only RandID.ir(voice); on a line before RandSeed.ir(1, seed);"
+                .to_owned(),
+        );
+    }
+    // A seed that comes first goes to a generator that others use.
+    random[..last].iter().any(|ugen| !is_id(ugen)).then(|| {
+        "RandID.ir comes after RandSeed.ir, so this would change the noise of other voices; \
+             put RandID.ir(voice); on a line before RandSeed.ir(1, seed);"
+            .to_owned()
+    })
 }
 
 fn check_outputs(description: &Description, problems: &mut Vec<String>) {

@@ -123,7 +123,7 @@ fn a_hit_cuts_off_the_last_one_on_its_track_only() {
     }
     // Each hit is told to end exactly when the next one starts.
     let voices = session.voices();
-    let track: Vec<_> = voices.iter().filter(|v| v.controls.len() == 3).collect();
+    let track: Vec<_> = voices.iter().filter(|v| v.controls.len() == 4).collect();
     assert!(track.len() > 20);
     for pair in track.windows(2) {
         assert_eq!(session.release_of(pair[0]), [pair[1].due]);

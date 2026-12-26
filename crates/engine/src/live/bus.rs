@@ -22,6 +22,10 @@ pub const VOICE_GROUP: i32 = 1;
 /// The first node ID for voices. The IDs below are for the bus itself.
 const FIRST_VOICE: i32 = 1000;
 
+/// How many random generators the live `scsynth` has, for its `-r`. With the
+/// default of 64, all voices with a higher number would share one.
+pub const GENERATORS: i32 = 8192;
+
 /// The node ID of the master synth.
 pub const MASTER: i32 = 2;
 
@@ -76,6 +80,13 @@ pub(super) fn voice_id(count: i32) -> i32 {
     FIRST_VOICE + 2 * count
 }
 
+/// The number of the random generator of the voice `id`. Consecutive voices have
+/// different ones. A voice that still sounds after [`GENERATORS`] later ones have
+/// started can share its own.
+fn generator_of(id: i32) -> i32 {
+    ((id - FIRST_VOICE) / 2).rem_euclid(GENERATORS)
+}
+
 /// The node ID of the group that only holds the voice `id`.
 fn group_of(id: i32) -> i32 {
     id + 1
@@ -89,7 +100,8 @@ fn is_voice(id: i32) -> bool {
 /// The packet that starts a voice at an OSC time, in a group of its own, so
 /// that no engine can reach [`VOICE_GROUP`] or another voice.
 pub(super) fn voice(time: u64, engine: &str, id: i32, seed: u32, params: &Params) -> Vec<u8> {
-    let messages = voice_in_own_group(engine, id, VOICE_GROUP, VOICE_BUS, seed, params);
+    let generator = generator_of(id);
+    let messages = voice_in_own_group(engine, id, VOICE_GROUP, VOICE_BUS, seed, generator, params);
     bundle(time, &messages)
 }
 
@@ -158,7 +170,9 @@ pub(super) fn clean_up(id: i32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::process::{Command, Stdio};
 
+    use super::*;
     use crate::sclang::{Limits, Reply, Worker};
     use crate::supercollider::{SearchEnv, resolve};
 
@@ -182,5 +196,87 @@ mod tests {
             std::fs::read(&compiled).unwrap() == fresh,
             "master.scd has changed; run the tests once with AION_UPDATE_MASTER=1"
         );
+    }
+
+    #[test]
+    fn consecutive_voices_have_different_generators() {
+        let numbers = [0, 1, 2, 8190, 8191, 8192, 8193].map(|count| generator_of(voice_id(count)));
+        assert_eq!(numbers, [0, 1, 2, 8190, 8191, 0, 1]);
+    }
+
+    /// What the hardware would get in half a second from voices of starter
+    /// engines, given by their start in seconds, engine, count and level. It is
+    /// played offline, with the messages and generators of the live server.
+    fn heard(voices: &[(f64, &str, i32, f64)]) -> Vec<f32> {
+        let binaries = resolve(None, &SearchEnv::from_process()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let engines = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/init");
+        let mut worker = Worker::new(&binaries.sclang, Limits::default());
+
+        let osc_time = |seconds: f64| (seconds * (1u64 << 32) as f64) as u64;
+        let mut packets = setup(Preview::Stereo, false)
+            .map(|message| bundle(0, &[message]))
+            .to_vec();
+        for engine in ["snare", "hat"] {
+            let compiled = dir.path().join(engine);
+            let reply = worker.compile(&engines.join(format!("{engine}.scd")), &compiled);
+            assert!(matches!(reply, Ok(Ok((Reply::Ok(_), _)))), "{reply:?}");
+            let synthdef = std::fs::read(compiled).unwrap();
+            packets.push(bundle(0, &[message("/d_recv", &[Arg::Blob(&synthdef)])]));
+        }
+        for (start, engine, count, amp) in voices {
+            let params = Params::from([("amp".to_owned(), *amp)]);
+            let id = voice_id(*count);
+            packets.push(voice(osc_time(*start), engine, id, 7, &params));
+        }
+        // scsynth 3.14.1 crashes if a limiter still runs when it finishes.
+        let free = message("/g_deepFree", &[Arg::Int(0)]);
+        packets.push(bundle(osc_time(0.5), &[free]));
+        let score: Vec<u8> = packets
+            .iter()
+            .flat_map(|packet| [&(packet.len() as i32).to_be_bytes(), &packet[..]].concat())
+            .collect();
+
+        std::fs::write(dir.path().join("score.osc"), score).unwrap();
+        let output = Command::new(binaries.scsynth)
+            .args(["-N", "score.osc", "_", "out.wav", "48000", "WAV", "float"])
+            .args(["-i", "0", "-o", "2", "-D", "0"])
+            .args(["-r", &GENERATORS.to_string()])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let posted = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{}: {posted}", output.status);
+        assert!(!posted.contains("FAILURE"), "{posted}");
+        let wav = std::fs::read(dir.path().join("out.wav")).unwrap();
+        crate::wav::read_float(&wav).unwrap().samples
+    }
+
+    #[test]
+    fn a_noise_voice_is_the_same_with_other_voices_over_it() {
+        const LAST: i32 = GENERATORS - 1;
+        let snare = |count| (0.01, "snare", count, 0.5);
+        // Three silent hats while the snare sounds. They seed their noise too.
+        let with_hats = |count, hats: [i32; 3]| {
+            let [a, b, c] = hats.map(|count| ("hat", count, 0.0));
+            heard(&[
+                snare(count),
+                (0.03, a.0, a.1, a.2),
+                (0.06, b.0, b.1, b.2),
+                (0.09, c.0, c.1, c.2),
+            ])
+        };
+        let alone = heard(&[snare(LAST)]);
+        let peak = alone.iter().fold(0.0f32, |peak, x| peak.max(x.abs()));
+        assert!(peak > 0.1, "{peak}");
+        // Any generator gives the same noise, so an export has it too.
+        assert!(heard(&[snare(0)]) == alone);
+
+        // The numbers start over after the last one.
+        assert!(with_hats(LAST, [LAST + 1, LAST + 2, LAST + 3]) == alone);
+        // With the number of the snare, the hats change its noise.
+        let sharing = [1, 2, 3].map(|round| LAST + round * GENERATORS);
+        assert!(with_hats(LAST, sharing) != alone);
     }
 }
