@@ -565,3 +565,83 @@ fn midi_shows_in_text_and_needs_a_port() {
     let midi = json!({"midi": {"channel": 5, "note": 60}, "steps": [{}, null, null, null]});
     assert_eq!(*track, midi);
 }
+
+/// With an offset, the note-off and the stop are still to be sent for a while
+/// after the first signal. A second one must not end the program before then.
+#[test]
+fn a_second_signal_soon_after_the_first_still_ends_the_note() {
+    let name = format!("aion-cli-twice-{}", std::process::id());
+    let (sender, received) = mpsc::channel();
+    let client = Client::new(&name).unwrap();
+    let _port = client
+        .virtual_destination(&name, move |packets| {
+            for packet in packets.iter() {
+                let _ = sender.send(packet.data().to_vec());
+            }
+        })
+        .unwrap();
+    // A note that lasts half a second.
+    let library = library("export default pattern({ bpm: 30 }, [midi(5).play('x...')])");
+    fs::write(
+        library.path().join("aion.json"),
+        r#"{"sc_version": "3.14.1", "sc_path": "stand-ins", "midi_offset_ms": 150}"#,
+    )
+    .unwrap();
+
+    let pairs = [("INT", "INT"), ("HUP", "TERM"), ("TERM", "HUP")];
+    for (run, (first, second)) in pairs.into_iter().enumerate() {
+        let args = ["play", "main.js", "--json", "--midi", &name];
+        let mut aion = Playing::start(&library, &args);
+        let mut bytes = Vec::new();
+        while !bytes.contains(&0x94) {
+            bytes.extend(received.recv_timeout(Duration::from_secs(30)).unwrap());
+        }
+        aion.signal(first);
+        std::thread::sleep(Duration::from_millis(80));
+        aion.signal(second);
+        assert_eq!(aion.next_of("stop")["reason"], "interrupted", "{first}");
+        assert_eq!(aion.wait().code(), Some(0), "{first} then {second}");
+        assert_eq!(aion.errors(), "");
+        assert_clean(&library, run + 1);
+
+        std::thread::sleep(Duration::from_millis(100));
+        bytes.extend(received.try_iter().flatten());
+        assert_eq!(bytes.last(), Some(&0xfc), "{first}: {bytes:x?}");
+        let count = |status: u8| bytes.iter().filter(|byte| **byte == status).count();
+        assert_eq!(count(0x94), count(0x84), "{first}: {bytes:x?}");
+    }
+}
+
+/// Stopping hangs here because nobody takes the first line, which is too long
+/// for the pipe.
+#[test]
+fn a_signal_a_second_after_the_first_ends_a_stop_that_hangs() {
+    // The names of its sounds make 300 kB.
+    let many = "many".repeat(75);
+    let library = library(&format!(
+        "export const {many} = Array.from({{ length: 1000 }}, () => sound('tone', {{ freq: 100 }}))"
+    ));
+    for (run, (name, number)) in [("HUP", 1), ("INT", 2), ("TERM", 15)]
+        .into_iter()
+        .enumerate()
+    {
+        let args = ["play", "main.js", "--sound", &many, "--json"];
+        let mut child = command(&library, &args).spawn().unwrap();
+        // Once one byte is here it is printing, and it stays at that.
+        let mut output = child.stdout.take().unwrap();
+        output.read_exact(&mut [0]).unwrap();
+        let mut aion = Playing { child, lines: None };
+        let pid = pids(&library)[run];
+        aion.signal(name);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(aion.child.try_wait().unwrap(), None, "{name}");
+        aion.signal(name);
+        assert_eq!(aion.wait().code(), Some(128 + number), "{name}");
+        // The watchdog needs a moment.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while is_running(pid) {
+            assert!(Instant::now() < deadline, "scsynth {pid} is still running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
