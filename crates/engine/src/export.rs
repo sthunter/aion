@@ -6,6 +6,7 @@ mod bounce;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -129,18 +130,35 @@ pub fn export(
         sounds: Vec::new(),
         failed: Vec::new(),
     };
-    // Names that differ only in case are one file on most Macs.
+    // Reserve names even when the first sound fails to render. Empty files on
+    // the destination volume follow its Unicode and case comparison rules.
+    let reservations = tempfile::tempdir_in(&directory).map_err(|e| {
+        Error::new(
+            "export_unwritable",
+            format!("could not reserve names in {DIRECTORY}/: {e}"),
+        )
+    })?;
     let mut taken = HashSet::new();
     for sound in sounds {
-        let result = if taken.insert(sound.name.to_lowercase()) {
-            job.export(sound)
-        } else {
+        let file_name = format!("{}.wav", sound.name);
+        let result = if file_name.contains('/') {
+            Err(job.problem(sound, "a sound name cannot contain /".to_owned()))
+        } else if !taken.insert(sound.name.to_lowercase()) {
             Err(job.problem(
                 sound,
                 "another sound's name differs only in upper and lower case, and both would \
                  use the same file; rename one"
                     .to_owned(),
             ))
+        } else {
+            match fs::File::create_new(reservations.path().join(&file_name)) {
+                Ok(_) => job.export(sound),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(job.problem(
+                    sound,
+                    "another sound would use the same file; rename one".to_owned(),
+                )),
+                Err(e) => Err(job.problem(sound, format!("could not reserve {file_name}: {e}"))),
+            }
         };
         match result {
             Ok(sound) => exported.sounds.push(sound),
@@ -242,12 +260,12 @@ impl Job<'_> {
         let fail = |message: String| self.problem(named, message);
 
         let file_name = format!("{name}.wav");
-        let twin = case_twin(self.root, &file_name)
+        let twin = name_twin(self.root, &file_name)
             .map_err(|e| fail(format!("could not read {DIRECTORY}/: {e}")))?;
         if let Some(twin) = twin {
             return Err(fail(format!(
-                "{DIRECTORY}/{twin} exists, and its name differs from {file_name} only in upper \
-                 and lower case; rename the sound, or delete the file"
+                "{DIRECTORY}/{twin} exists and conflicts with {file_name}; \
+                 rename the sound, or delete the file"
             )));
         }
 
@@ -406,24 +424,36 @@ fn fold_down(channels: &master::Channels, warnings: &mut Vec<String>) -> master:
     mono
 }
 
-/// The WAV in `exports/` whose name differs from `file_name` only in upper and
-/// lower case. On most Macs the two are one file, so writing one would replace
-/// the other.
-fn case_twin(root: &Path, file_name: &str) -> io::Result<Option<String>> {
-    let entries = match fs::read_dir(root.join(DIRECTORY)) {
+/// Compare the directory entry reached by this spelling with the name on
+/// disk. Do not follow symlinks or mistake a second hard link for an alias.
+fn name_twin(root: &Path, file_name: &str) -> io::Result<Option<String>> {
+    let directory = root.join(DIRECTORY);
+    let inode = match fs::symlink_metadata(directory.join(file_name)) {
+        Ok(metadata) => Some(metadata.ino()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let wanted = file_name.to_lowercase();
+    let mut alias = None;
+    let mut exact = false;
     for entry in entries {
-        let found = entry?.file_name();
-        let found = found.to_string_lossy();
-        if found != file_name && found.to_lowercase() == wanted {
-            return Ok(Some(found.into_owned()));
+        let entry = entry?;
+        let found = entry.file_name();
+        if found == file_name {
+            exact = true;
+        } else if found.to_string_lossy().to_lowercase() == wanted {
+            // Preserve the case check even on case-sensitive volumes.
+            return Ok(Some(found.to_string_lossy().into_owned()));
+        } else if Some(entry.ino()) == inode {
+            alias = Some(found.to_string_lossy().into_owned());
         }
     }
-    Ok(None)
+    Ok(if exact { None } else { alias })
 }
 
 /// Writes under a temporary name first, so that a reader never sees half a

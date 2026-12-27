@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Serialize;
 
-use super::{CAP_SECONDS, DIRECTORY, Profile, case_twin, fold_down, replace, target_level};
+use super::{CAP_SECONDS, DIRECTORY, Profile, fold_down, name_twin, replace, target_level};
 use crate::check::{self, InspectedPattern};
 use crate::config::Config;
 use crate::diagnostic::Diagnostic;
@@ -93,12 +93,11 @@ pub fn export_pattern(
         let message = format!("could not write {}: {message}", path.display());
         Error::new("export_unwritable", message)
     };
-    let twin = case_twin(root, &file_name).map_err(|e| unwritable(e.to_string()))?;
+    let twin = name_twin(root, &file_name).map_err(|e| unwritable(e.to_string()))?;
     if let Some(twin) = twin {
         let message = format!(
-            "could not export the pattern of {label}: {DIRECTORY}/{twin} exists, and its name \
-             differs from {file_name} only in upper and lower case; rename {label}, or delete \
-             {DIRECTORY}/{twin}"
+            "could not export the pattern of {label}: {DIRECTORY}/{twin} exists and \
+             conflicts with {file_name}; rename {label}, or delete {DIRECTORY}/{twin}"
         );
         return Err(Error::new("export_failed", message));
     }

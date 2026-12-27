@@ -581,3 +581,47 @@ fn headroom_sets_the_peak_and_must_not_clip() {
         assert_near(dbfs(Wav::read(dir.path(), "a").peak()), expected, 0.01);
     }
 }
+
+#[test]
+fn unicode_aliases_cannot_replace_an_export_or_share_a_batch() {
+    let dir = library("");
+    let exports = dir.path().join("exports");
+    fs::create_dir(&exports).unwrap();
+    let mut js = String::new();
+    let mut expected = Vec::new();
+    for (first, second) in [
+        ("ς", "σ"),
+        ("e\u{301}", "é"),
+        ("ss", "ß"),
+        ("s", "ſ"),
+        ("fi", "ﬁ"),
+    ] {
+        let existing = exports.join(format!("{first}.wav"));
+        fs::write(&existing, b"original").unwrap();
+        if !exports.join(format!("{second}.wav")).exists() {
+            // This volume distinguishes the two spellings.
+            continue;
+        }
+        js.push_str(&format!("export const {second} = sound('hit')\n"));
+        js.push_str(&format!("export const batch{first} = sound('hit')\n"));
+        js.push_str(&format!("export const batch{second} = sound('hit')\n"));
+        expected.push((existing, second));
+    }
+    if expected.is_empty() {
+        return;
+    }
+    fs::write(dir.path().join("main.js"), js).unwrap();
+    let (result, diagnostics) = try_export(dir.path(), None, Profile::Digitakt1).unwrap();
+    assert_eq!(result.sounds.len(), expected.len(), "{diagnostics:?}");
+    for (existing, second) in expected {
+        assert_eq!(fs::read(existing).unwrap(), b"original");
+        assert!(result.failed.contains(&second.to_owned()));
+        let alias = format!("batch{second}");
+        assert!(result.failed.contains(&alias));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.message.starts_with(&format!("{alias}: another sound")))
+        );
+    }
+}
