@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use aion_engine::osc::between;
 use aion_engine::play::{Change, Line, Start};
-use aion_engine::timeline::{Moment, Timeline};
+use aion_engine::timeline::{Moment, Phase, Timeline};
 
 use super::{At, Size, Style, Text, View, frame, startup};
 
@@ -211,7 +211,8 @@ impl Monitor {
         let Some((bar, _)) = &moment.heard else {
             return;
         };
-        if bar.revision != self.revision {
+        // While paused, a pattern that waits is shown before it is heard.
+        if bar.revision != self.revision && moment.phase != Phase::Paused {
             self.revision = bar.revision;
             self.reloaded = Some(now);
         }
@@ -230,7 +231,7 @@ impl Monitor {
             file: &start.file,
             pattern,
             at: self.at,
-            paused: false,
+            paused: moment.phase == Phase::Paused,
             muted: start.silent,
             // T-56 reads them.
             keys: false,

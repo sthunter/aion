@@ -87,7 +87,7 @@ pub struct View<'a> {
     pub muted: bool,
     /// Whether Space pauses and resumes.
     pub keys: bool,
-    /// A saved pattern waits for the next bar.
+    /// A saved pattern waits for the next bar, or for the end of the pause.
     pub pending: bool,
     /// A save was loaded, such as one that fixes a failure.
     pub reloaded: bool,
@@ -281,7 +281,12 @@ fn messages(view: &View, text: &Text) -> Vec<String> {
         messages.push(text.mark(Role::Error, "Clipping", &line));
     }
     if view.pending {
-        messages.push(text.cut("Reload pending  starts at the next bar"));
+        let when = if view.paused {
+            "starts at bar 1 on resume"
+        } else {
+            "starts at the next bar"
+        };
+        messages.push(text.cut(&format!("Reload pending  {when}")));
     }
     if view.reloaded {
         let line = text.cut("Reloaded");

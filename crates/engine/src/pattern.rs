@@ -19,6 +19,11 @@ pub const DEFAULT_VELOCITY: u8 = 100;
 /// floats, which hold every whole number up to 2^24 exactly.
 pub const SYNTH_SEED_LIMIT: u32 = 1 << 24;
 
+/// Times of the same moment that were calculated in different ways are this
+/// close, in seconds. Two steps, or a step and a clock pulse, never are unless
+/// they are the same moment.
+pub(crate) const SAME_TIME: f64 = 1e-6;
+
 pub type Params = BTreeMap<String, f64>;
 
 /// Where a library file made something, as the JavaScript engine counts.
@@ -318,6 +323,26 @@ impl Structure {
 
     fn step_time(&self, step: u32) -> f64 {
         step_time(self.bpm, self.swing, step)
+    }
+
+    /// When a step starts, in seconds from the start of the first cycle. The
+    /// steps count over all cycles, from 0.
+    pub(crate) fn time_of(&self, step: u64) -> f64 {
+        let steps = u64::from(self.steps());
+        // The same sum as for the hits.
+        (step / steps) as f64 * self.cycle_seconds() + self.step_time((step % steps) as u32)
+    }
+
+    /// The first step that starts after a time, both as in
+    /// [`Structure::time_of`].
+    pub(crate) fn step_after(&self, time: f64) -> u64 {
+        // Swing delays a step by less than its length, so no step before this
+        // one can still be to come.
+        let mut step = ((time / self.step_seconds()) as u64).saturating_sub(1);
+        while self.time_of(step) <= time + SAME_TIME {
+            step += 1;
+        }
+        step
     }
 
     fn events(&self) -> (Vec<Event>, Vec<Note>) {

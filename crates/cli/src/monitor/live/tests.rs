@@ -480,6 +480,45 @@ fn a_new_pattern_is_pending_until_it_is_heard() {
 }
 
 #[test]
+fn a_pause_shows_the_step_that_comes_next() {
+    let [old, new] = ["x...", "xx.."].map(|steps| slow(50.0, steps));
+    let bar = |pattern: &InspectedPattern, milliseconds: f64, revision: u64| Bar {
+        at: at(milliseconds),
+        cycle: 1,
+        bar: 1,
+        revision,
+        pattern: Arc::new(pattern.clone()),
+    };
+    let mut fake = Fake::new(&old);
+    fake.bar(&old, 0.0, (1, 1), 0);
+    fake.go(260.0);
+    fake.screen.assert_shows("Playing");
+    fake.timeline.hold(bar(&old, 0.0, 0), 3);
+    fake.go(400.0);
+    fake.screen.assert_shows("Paused");
+    assert_eq!(fake.screen.caret(), Some(column(3)));
+    assert!(!fake.go(3000.0));
+
+    // It was not heard, so it does not count as loaded.
+    fake.timeline.wait(true);
+    fake.timeline.hold(bar(&new, 0.0, 1), 0);
+    fake.hear(reload(Change::Structural));
+    fake.go(3100.0);
+    fake.screen
+        .assert_shows("Reload pending  starts at bar 1 on resume");
+    fake.screen.assert_shows("01 kick   xx.. xx..");
+    fake.screen.assert_hides("Reloaded");
+    assert_eq!(fake.screen.caret(), Some(column(0)));
+
+    fake.timeline.resume(bar(&new, 5000.0, 1), 0, at(4900.0));
+    fake.bar(&new, 5000.0, (1, 1), 1);
+    fake.go(5001.0);
+    fake.screen.assert_shows("Playing");
+    fake.screen.assert_shows("Reloaded");
+    fake.screen.assert_hides("pending");
+}
+
+#[test]
 fn a_failure_stays_until_the_recovery_and_is_printed_in_full_once() {
     let pattern = slow(50.0, "x...");
     let mut fake = Fake::new(&pattern);

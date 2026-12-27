@@ -12,6 +12,10 @@
 //! Meanwhile, another thread loads what is saved, see [`crate::reload`]. A new
 //! pattern starts on a bar line, and is counted from there. What is heard when
 //! is written down in a [`Timeline`].
+//!
+//! A pattern can be paused, see [`Transport`]. What was sent cannot be taken
+//! back, so it stops before the first step that nothing was sent for. All later
+//! times move once it goes on.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -33,13 +37,13 @@ use crate::live::bus::CEILING;
 use crate::live::{Event, Live, Loudest, Preview};
 use crate::master::decibels;
 use crate::midi::{Output, PULSES_PER_BAR, Port};
-use crate::osc::{NOW, after, between, now};
-use crate::pattern::{self, Difference, Params, Pattern, Structure};
+use crate::osc::{NOW, after, between, earlier, now};
+use crate::pattern::{self, Difference, Params, Pattern, SAME_TIME, STEPS_PER_BAR, Structure};
 use crate::reload::{self, Given, Program, Reloader, Source, Update, Version, Watched};
 use crate::report::Error;
 use crate::sclang::Limits;
 use crate::supercollider::{self, Installation, SearchEnv};
-use crate::timeline::{Bar, Timeline};
+use crate::timeline::{Bar, Timeline, Transport};
 
 /// How long before its time each voice is sent. It is longer by as much as MIDI
 /// is sent earlier than the audio.
@@ -125,7 +129,8 @@ pub enum Change {
     /// apply at once.
     Parameter,
     /// The pattern changed in another way. The new one starts at the next bar,
-    /// which is bar 1 of cycle 1. With sounds, they changed in another way.
+    /// which is bar 1 of cycle 1, or with that bar when a pause ends. With
+    /// sounds, they changed in another way.
     Structural,
     /// Engines changed. They apply from the next hit.
     Engine,
@@ -266,6 +271,12 @@ impl Playback {
         self.timeline.clone()
     }
 
+    /// Pauses and resumes the pattern, also before it runs. Nobody has to. `None`
+    /// if it plays sounds.
+    pub fn transport(&self) -> Option<Transport> {
+        (self.material() == Material::Loop).then(|| Transport::new(self.timeline()))
+    }
+
     /// Plays until something sets `stop`, or until the sounds are over if they
     /// play only once. When this returns, `scsynth` is gone and `stop` is set.
     ///
@@ -331,6 +342,7 @@ impl Playback {
             stop,
             lines,
             timeline: &self.timeline,
+            is_pause_wanted: false,
             voices: HashMap::new(),
             started: HashSet::new(),
             releases: Vec::new(),
@@ -404,6 +416,8 @@ struct Player<'a> {
     stop: &'a AtomicBool,
     lines: &'a Sender<Line>,
     timeline: &'a Timeline,
+    /// What the timeline said last.
+    is_pause_wanted: bool,
     /// The voices that have not ended.
     voices: HashMap<i32, Voice>,
     /// Those of them that `scsynth` said it started.
@@ -435,10 +449,93 @@ struct Position {
     bar: u64,
 }
 
+/// A pattern that plays.
+struct Course {
+    pattern: Pattern,
+    /// What to go on with from the next bar line, or after a pause.
+    next: Option<Pattern>,
+    /// The pattern for the timeline, and how many there were before it.
+    shown: Arc<InspectedPattern>,
+    revision: u64,
+    /// When the pattern started, in OSC time. If it was held up or paused, it is
+    /// as much later.
+    start: u64,
+    position: Position,
+    /// The first step that nothing was sent for. Counts over all cycles.
+    free: u64,
+    /// Each track's last voice.
+    last: Vec<Option<i32>>,
+}
+
+impl Course {
+    fn new(pattern: Pattern, start: u64) -> Self {
+        Self {
+            next: None,
+            shown: Arc::new(check::inspect_pattern(&pattern.structure)),
+            revision: 0,
+            start,
+            position: Position::default(),
+            free: 0,
+            last: vec![None; pattern.structure.tracks.len()],
+            pattern,
+        }
+    }
+
+    /// When a step is heard, counted over all cycles.
+    fn time_of(&self, step: u64) -> u64 {
+        after(self.start, seconds(self.pattern.structure.time_of(step)))
+    }
+
+    /// The bar that a step is in, and the step within it.
+    fn bar_of(&self, step: u64) -> (Bar, u32) {
+        let bars = u64::from(self.pattern.structure.bars);
+        let steps = u64::from(STEPS_PER_BAR);
+        let bar = step / steps;
+        let bar = Bar {
+            at: self.time_of(bar * steps),
+            cycle: bar / bars + 1,
+            bar: (bar % bars) as u32 + 1,
+            revision: self.revision,
+            pattern: self.shown.clone(),
+        };
+        (bar, (step % steps) as u32)
+    }
+
+    /// The first step that can still be left out at `now`.
+    fn next_free(&self, now: u64) -> u64 {
+        if !between(now, self.start).is_zero() {
+            return self.free;
+        }
+        let since = between(self.start, now).as_secs_f64();
+        self.free.max(self.pattern.structure.step_after(since))
+    }
+}
+
+/// A pause that was asked for.
+struct Pause {
+    /// The first step that is left out, and the one to go on with. Counts over
+    /// all cycles.
+    step: u64,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Nothing has changed yet, so it can still be called off.
+    Planned,
+    /// All voices were told to end at the step.
+    Released,
+    /// The time of the step has come.
+    Held,
+}
+
+/// The bar lines that were sent, until they are printed.
+type Upcoming = VecDeque<(u64, Announced, Line)>;
+
 /// What to send next.
 enum Item<'a> {
-    /// The pattern can only be replaced here, as nothing after the line was
-    /// sent.
+    /// While it plays, the pattern can only be replaced here, as nothing after
+    /// the line was sent.
     Line,
     Pulse,
     Note(&'a pattern::Note),
@@ -521,32 +618,63 @@ struct Clipping {
 
 impl Player<'_> {
     /// Loops the pattern until something stops it.
-    fn play_pattern(&mut self, mut pattern: Pattern, preview: Preview) -> Result<(), Halt> {
-        // What to go on with from the next bar line.
-        let mut next: Option<Pattern> = None;
-        // The pattern for the timeline, and how many there were before it.
-        let mut shown = Arc::new(check::inspect_pattern(&pattern.structure));
-        let mut revision = 0;
-        // Each track's last voice.
-        let mut last = vec![None; pattern.structure.tracks.len()];
-        let mut start = after(now(), self.lookahead);
-        let mut position = Position::default();
-        // The bar lines that were sent, until they are printed.
-        let mut upcoming: VecDeque<(u64, Announced, Line)> = VecDeque::new();
+    fn play_pattern(&mut self, pattern: Pattern, preview: Preview) -> Result<(), Halt> {
+        let mut course = Course::new(pattern, after(now(), self.lookahead));
+        let mut upcoming = Upcoming::new();
+        let mut pause: Option<Pause> = None;
         loop {
             if let Some(update) = self.update.take() {
-                self.apply(update, &mut pattern, &mut next);
+                self.apply(update, &mut course.pattern, &mut course.next);
+                if let Some(pause) = pause.as_ref().filter(|p| p.stage == Stage::Held) {
+                    self.show_held(&course, pause);
+                }
             }
 
-            let (next_seconds, item) = position.next(&pattern);
+            self.is_pause_wanted = self.timeline.is_pause_wanted();
+            match &pause {
+                None if self.is_pause_wanted => {
+                    pause = Some(Pause {
+                        step: course.next_free(now()),
+                        stage: Stage::Planned,
+                    });
+                }
+                Some(Pause { stage, step }) if !self.is_pause_wanted => match stage {
+                    Stage::Planned => pause = None,
+                    // The voices were told to end, so it has to come to that.
+                    Stage::Released => {}
+                    Stage::Held => {
+                        // What was loaded before counts.
+                        self.update = self.updates.try_recv().ok();
+                        if self.update.is_some() {
+                            continue;
+                        }
+                        if self.stop.load(Ordering::Relaxed) {
+                            return Err(Halt::Interrupted);
+                        }
+                        self.resume(&mut course, *step, preview);
+                        pause = None;
+                    }
+                },
+                _ => {}
+            }
+
+            let (next_seconds, item) = course.position.next(&course.pattern);
+            if let Some(pause) = &mut pause {
+                let end = course.pattern.structure.time_of(pause.step);
+                // Everything before the step was sent.
+                if next_seconds > end - SAME_TIME {
+                    self.hold(&mut course, pause, &mut upcoming)?;
+                    continue;
+                }
+            }
 
             // Being a little late is made up for. But after the computer slept
             // or this process was suspended, it would play all that was missed
             // at once.
-            let late = between(after(start, seconds(next_seconds)), now());
+            let late = between(after(course.start, seconds(next_seconds)), now());
             if late > LOOKAHEAD {
                 let by = late + self.lookahead;
-                start = after(start, by);
+                course.start = after(course.start, by);
                 self.timeline.hold_up(by, now());
                 self.warn(Diagnostic::warning(format!(
                     "playback was held up for {:.1} seconds; it goes on from where it was",
@@ -555,12 +683,8 @@ impl Player<'_> {
             }
             self.timeline.vouch(now());
 
-            while let Some((_, number, line)) =
-                upcoming.pop_front_if(|(at, ..)| between(now(), *at).is_zero())
-            {
-                self.begin(number, line);
-            }
-            let time = after(start, seconds(next_seconds));
+            self.begin_bars(&mut upcoming, now());
+            let time = after(course.start, seconds(next_seconds));
             let mut wait = between(after(now(), self.lookahead), time);
             if !wait.is_zero() {
                 if let Some((at, ..)) = upcoming.front() {
@@ -570,64 +694,53 @@ impl Player<'_> {
                 continue;
             }
 
+            let free = course.pattern.structure.step_after(next_seconds);
+            course.free = course.free.max(free);
             let event = match item {
                 Item::Hit(event) => event,
                 Item::Pulse => {
                     if let Some(midi) = &self.midi {
                         midi.pulse(time);
                     }
-                    position.pulse += 1;
+                    course.position.pulse += 1;
                     continue;
                 }
                 Item::Note(note) => {
                     if let Some(midi) = &self.midi {
-                        let length = seconds(pattern.structure.step_seconds());
+                        let length = seconds(course.pattern.structure.step_seconds());
                         midi.note(time, length, note.channel, note.note, note.velocity);
                     }
-                    position.note += 1;
+                    course.position.note += 1;
                     continue;
                 }
                 Item::Line => {
-                    if let Some(next) = next.take() {
-                        self.leave_tracks(&mut last, &next, preview, time);
-                        shown = Arc::new(check::inspect_pattern(&next.structure));
-                        revision += 1;
-                        pattern = next;
-                        start = time;
-                        position = Position::default();
-                    }
+                    self.take_over(&mut course, time, preview);
                     if let Some(midi) = &mut self.midi {
-                        match (midi.is_running(), pattern.structure.has_midi()) {
+                        match (midi.is_running(), course.pattern.structure.has_midi()) {
                             (false, true) => midi.start(time),
                             (true, false) => midi.stop(time),
                             _ => {}
                         }
                     }
                     let number = self.announce(time);
-                    let bars = u64::from(pattern.structure.bars);
-                    let cycle = position.bar / bars + 1;
-                    let bar = (position.bar % bars) as u32 + 1;
-                    let sent = Bar {
-                        at: time,
-                        cycle,
-                        bar,
-                        revision,
-                        pattern: shown.clone(),
-                    };
+                    let step = course.position.bar * u64::from(STEPS_PER_BAR);
+                    let (sent, _) = course.bar_of(step);
+                    let Bar { cycle, bar, .. } = sent;
                     self.timeline.add(sent, now());
                     upcoming.push_back((time, number, Line::Bar { cycle, bar }));
-                    position.bar += 1;
+                    course.position.bar += 1;
+                    course.free = course.free.max(step + 1);
                     continue;
                 }
             };
-            let last = &mut last[event.track];
+            let last = &mut course.last[event.track];
             if let Some(voice) = last.take()
                 && preview == Preview::Digitakt
                 && self.voices.contains_key(&voice)
             {
                 self.cut(time, voice);
             }
-            let cycle = position.hit / pattern.events.len() as u64 + 1;
+            let cycle = course.position.hit / course.pattern.events.len() as u64 + 1;
             let seed = event.synth_seed(cycle);
             let voice = Voice {
                 engine: event.engine.clone(),
@@ -645,10 +758,99 @@ impl Player<'_> {
                 self.limits
                     .push((after(time, limit), voice, event.duration.is_some()));
             }
-            position.hit += 1;
+            course.position.hit += 1;
             // Notices a request to stop even if there is always a hit to send.
             self.listen(now(), None)?;
         }
+    }
+
+    /// Lets the pattern that waits start at `time`, if there is one.
+    fn take_over(&mut self, course: &mut Course, time: u64, preview: Preview) {
+        let Some(next) = course.next.take() else {
+            return;
+        };
+        self.leave_tracks(&mut course.last, &next, preview, time);
+        course.shown = Arc::new(check::inspect_pattern(&next.structure));
+        course.revision += 1;
+        course.pattern = next;
+        course.start = time;
+        course.position = Position::default();
+        course.free = 0;
+    }
+
+    /// Does what comes next for a pause, once everything before its step was
+    /// sent. Then waits for a moment.
+    fn hold(
+        &mut self,
+        course: &mut Course,
+        pause: &mut Pause,
+        upcoming: &mut Upcoming,
+    ) -> Result<(), Halt> {
+        let time = course.time_of(pause.step);
+        let now = now();
+        // They all come before the step.
+        self.begin_bars(upcoming, now);
+        let mut wait = match pause.stage {
+            // The voices are told as late as hits are sent. Until then, nothing
+            // is lost if it is called off.
+            Stage::Planned => between(after(now, self.lookahead), time),
+            Stage::Released => between(now, time),
+            Stage::Held => LOOKAHEAD,
+        };
+        if wait.is_zero() {
+            if pause.stage == Stage::Planned {
+                let voices: Vec<_> = self.voices.keys().copied().collect();
+                for voice in voices {
+                    self.cut(time, voice);
+                }
+                course.last.fill(None);
+                pause.stage = Stage::Released;
+            } else {
+                pause.stage = Stage::Held;
+                self.show_held(course, pause);
+            }
+            return Ok(());
+        }
+        if let Some((at, ..)) = upcoming.front() {
+            wait = wait.min(between(now, *at));
+        }
+        self.listen(after(now, wait), None)
+    }
+
+    /// Shows the step that comes next, which is the first one of the pattern
+    /// that waits, if there is one.
+    fn show_held(&self, course: &Course, pause: &Pause) {
+        let (bar, step) = match &course.next {
+            Some(next) => {
+                let bar = Bar {
+                    at: now(),
+                    cycle: 1,
+                    bar: 1,
+                    revision: course.revision + 1,
+                    pattern: Arc::new(check::inspect_pattern(&next.structure)),
+                };
+                (bar, 0)
+            }
+            None => course.bar_of(pause.step),
+        };
+        self.timeline.hold(bar, step);
+    }
+
+    /// Goes on after a pause, with its step or with the pattern that waits.
+    fn resume(&mut self, course: &mut Course, step: u64, preview: Preview) {
+        let time = after(now(), self.lookahead);
+        let step = if course.next.is_some() {
+            self.take_over(course, time, preview);
+            0
+        } else {
+            let before = seconds(course.pattern.structure.time_of(step));
+            course.start = earlier(time, before);
+            // Another pause must not go back.
+            course.free = step;
+            step
+        };
+        let (bar, step) = course.bar_of(step);
+        self.timeline.resume(bar, step, now());
     }
 
     /// Changes the parameters of `pattern` at once if that is all that is new.
@@ -882,6 +1084,15 @@ impl Player<'_> {
         Announced(self.clipping.sent)
     }
 
+    /// Prints the bars that have started by `now`.
+    fn begin_bars(&mut self, upcoming: &mut Upcoming, now: u64) {
+        while let Some((_, number, line)) =
+            upcoming.pop_front_if(|(at, ..)| between(now, *at).is_zero())
+        {
+            self.begin(number, line);
+        }
+    }
+
     /// Prints a bar or sound that was announced, as it starts.
     fn begin(&mut self, Announced(number): Announced, line: Line) {
         self.tell(line);
@@ -957,7 +1168,7 @@ impl Player<'_> {
     }
 
     /// Handles what happens until `until`, until `voice` has ended, or until
-    /// there is an update.
+    /// there is an update or a request to pause or resume.
     fn listen(&mut self, until: u64, voice: Option<i32>) -> Result<(), Halt> {
         loop {
             if self.stop.load(Ordering::Relaxed) {
@@ -976,7 +1187,9 @@ impl Player<'_> {
             if self.update.is_none() {
                 self.update = self.updates.try_recv().ok();
             }
-            if self.update.is_some() || voice.is_some_and(|voice| !self.voices.contains_key(&voice))
+            if self.update.is_some()
+                || voice.is_some_and(|voice| !self.voices.contains_key(&voice))
+                || self.timeline.is_pause_wanted() != self.is_pause_wanted
             {
                 return Ok(());
             }
@@ -1112,4 +1325,106 @@ fn difference(old: &[NamedSound], new: &[NamedSound]) -> Option<Difference> {
     let differences = pairs.filter_map(|(old, new)| old.sound.difference(&new.sound));
     // Anything but parameters counts more.
     differences.max_by_key(|difference| *difference == Difference::Structure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pattern::{Instrument, Midi, Track};
+
+    const START: u64 = 1000 << 32;
+
+    /// A pattern without any hits that has a clock.
+    fn course(bpm: f64, swing: f64) -> Course {
+        let track = Track {
+            instrument: Instrument::Midi(Midi {
+                channel: 1,
+                note: 60,
+            }),
+            steps: vec![None],
+            ties: Vec::new(),
+            named_pitches: vec![false],
+            origin: None,
+        };
+        let structure = Structure {
+            bpm,
+            bars: 3,
+            swing,
+            seed: 0,
+            tracks: vec![track],
+        };
+        Course::new(Pattern::new(structure), START)
+    }
+
+    /// The step is the first one after now, whatever the tempo and swing, and
+    /// also on bar and cycle lines and after a long time.
+    #[test]
+    fn the_first_free_step_is_the_next_one() {
+        for (bpm, swing) in [(120.0, 50.0), (126.0, 54.0), (1000.0, 80.0), (1.0, 66.0)] {
+            let course = course(bpm, swing);
+            for step in (0..100).chain(1_000_000..1_000_100) {
+                let time = course.time_of(step);
+                let moment = Duration::from_micros(10);
+                assert_eq!(course.next_free(time), step + 1, "{bpm} {swing}");
+                assert_eq!(course.next_free(after(time, moment)), step + 1);
+                assert_eq!(course.next_free(earlier(time, moment)), step);
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_that_was_sent_is_not_free() {
+        let mut course = course(120.0, 60.0);
+        course.free = 7;
+        assert_eq!(course.next_free(earlier(START, LOOKAHEAD)), 7);
+        assert_eq!(course.next_free(course.time_of(3)), 7);
+        assert_eq!(course.next_free(course.time_of(9)), 10);
+    }
+
+    /// A pause takes a step together with its bar line and clock pulse, and the
+    /// pulses before it are not left out.
+    #[test]
+    fn what_belongs_to_a_step_is_not_before_it() {
+        for (bpm, swing) in [(487.3, 50.0), (126.0, 54.0), (1000.0, 80.0), (263.7, 62.0)] {
+            let mut course = course(bpm, swing);
+            let structure = &course.pattern.structure;
+            for step in 0..2000_u64 {
+                // What is sent before the step.
+                let end = structure.time_of(step);
+                let (bar, pulse) = loop {
+                    let (time, item) = course.position.next(&course.pattern);
+                    if time > end - SAME_TIME {
+                        break (course.position.bar, course.position.pulse);
+                    }
+                    match item {
+                        Item::Line => course.position.bar += 1,
+                        Item::Pulse => course.position.pulse += 1,
+                        _ => unreachable!(),
+                    }
+                };
+                assert_eq!(bar, step.div_ceil(16), "{bpm}, step {step}");
+                let late = if step % 2 == 1 {
+                    (swing - 50.0) / 50.0
+                } else {
+                    0.0
+                };
+                let pulses = (step as f64 + late) * 6.0;
+                assert_eq!(pulse, (pulses - 1e-3).ceil() as u64, "{bpm}, step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_knows_its_bar() {
+        let course = course(120.0, 60.0);
+        for (step, cycle, bar, within) in
+            [(0, 1, 1, 0), (47, 1, 3, 15), (48, 2, 1, 0), (85, 2, 3, 5)]
+        {
+            let (found, step_in_bar) = course.bar_of(step);
+            assert_eq!((found.cycle, found.bar, step_in_bar), (cycle, bar, within));
+            let error = between(found.time_of(within), course.time_of(step))
+                + between(course.time_of(step), found.time_of(within));
+            assert!(error < Duration::from_micros(1), "{error:?}");
+        }
+    }
 }
