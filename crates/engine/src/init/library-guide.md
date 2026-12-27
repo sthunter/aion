@@ -278,6 +278,9 @@ SynthDef(\tom, { |out = 0, amp = 0.7, seed = 0, voice = 0, gate = 1,
   string of `x` (hit) and `.` (rest), where spaces are ignored, or an array
   holding `null` for a rest and an object of params for a hit. A track shorter
   than the pattern repeats.
+- For a sound, `play(string, symbols)` maps each character in the dictionary
+  to a hit object, just like an array entry. Keys are case-sensitive. The
+  characters `x`, `.`, whitespace, `|` and `-` are reserved.
 - `midi(channel, { note = 60 })` makes a MIDI voice, used like a sound:
   `midi(1).play("x...")`. Channels are 1 to 16. In an array, a hit can set `note`
   (0 to 127) and `velocity` (1 to 127, 100 if not set), as in
@@ -294,6 +297,16 @@ On an engine with `freq` and no `note` parameter, a sound or hit can set
 `note: "F1"` in place of `freq: 43.65`. Use A to G, an optional `#` or `b`,
 then the octave. A4 is 440 Hz in twelve-tone equal temperament. A hit can
 override the sound using either form. Use only one form per object.
+
+Here the uppercase hit plays an octave higher and changes the cutoff.
+The four steps repeat across the bar.
+
+```js
+const bass = sound("bass")
+export default pattern({ bpm: 120 }, [
+  bass.play(".fF.", { f: { note: "F1" }, F: { note: "F2", cutoff: 470 } }),
+])
+```
 
 What a file exports:
 

@@ -116,15 +116,34 @@
     return value;
   };
 
-  const readStepString = (text) => {
+  const readSymbols = (symbols) => {
+    if (!isPlainObject(symbols)) {
+      throw new TypeError(`play(): symbols must be an object, got ${show(symbols)}`);
+    }
+    const hits = new Map();
+    for (const [key, hit] of Object.entries(symbols)) {
+      const where = `play(): symbol ${show(key)}`;
+      if ([...key].length !== 1) {
+        throw new TypeError(`${where}: use exactly one character per key`);
+      }
+      if ("x.|-".includes(key) || key.trim() === "") {
+        throw new TypeError(`${where} is reserved; choose another character`);
+      }
+      hits.set(key, readParams(hit, where));
+    }
+    return hits;
+  };
+
+  const readStepString = (text, hits) => {
     const steps = [];
     for (const [index, character] of [...text].entries()) {
       if (character === "x") steps.push([]);
       else if (character === ".") steps.push(null);
+      else if (hits?.has(character)) steps.push(hits.get(character));
       else if (character.trim() !== "") {
         throw new SyntaxError(
           `play(): unknown step character ${show(character)} at position ${index + 1}; ` +
-            `use "x" for a hit and "." for a rest`,
+            (hits ? "add it to the symbol dictionary" : 'use "x" for a hit and "." for a rest'),
         );
       }
     }
@@ -163,10 +182,14 @@
   };
 
   // Makes the play method of what a track can play.
-  const player = (instrument, readStep) => (written) => {
+  const player = (instrument, readStep) => (written, symbols) => {
+    if (symbols !== undefined && (!instrument.sound || typeof written !== "string")) {
+      throw new TypeError("play(): a symbol dictionary requires a sound and a step string");
+    }
     let steps;
-    if (typeof written === "string") steps = readStepString(written);
-    else if (Array.isArray(written)) steps = readStepArray(written, readStep);
+    if (typeof written === "string") {
+      steps = readStepString(written, symbols === undefined ? undefined : readSymbols(symbols));
+    } else if (Array.isArray(written)) steps = readStepArray(written, readStep);
     else {
       throw new TypeError(`play(): steps must be a string or an array, got ${show(written)}`);
     }
