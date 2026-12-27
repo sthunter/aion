@@ -7,6 +7,8 @@ use std::io::IsTerminal;
 
 use aion_engine::play::Material;
 
+use crate::monitor::Size;
+
 /// How `aion play` shows what happens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presentation {
@@ -14,10 +16,11 @@ pub enum Presentation {
     Json,
     /// An ordinary line log, which reads no input and has no control codes.
     Plain,
-    /// An interactive terminal that can show a monitor. There is none yet, so
-    /// it shows the same lines as [`Presentation::Plain`].
+    /// An interactive terminal, where a pattern gets a grid that follows it. A
+    /// sound still gets the same lines as with [`Presentation::Plain`].
     Monitor {
-        /// Whether the monitor may read keys.
+        /// Whether the monitor may read keys, which it does not do yet. It may
+        /// for a pattern only.
         keys: bool,
     },
 }
@@ -39,6 +42,37 @@ pub struct Terminal {
 unsafe extern "C" {
     fn tcgetpgrp(fd: i32) -> i32;
     fn getpgrp() -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+
+/// The request for the size of a terminal on macOS.
+const TIOCGWINSZ: u64 = 0x4008_7468;
+
+/// What it fills in, in cells and in pixels.
+#[repr(C)]
+#[derive(Default)]
+struct Winsize {
+    rows: u16,
+    columns: u16,
+    width: u16,
+    height: u16,
+}
+
+/// The size of the terminal on stdout now, or a common one if it does not say.
+pub fn size() -> Size {
+    let mut size = Winsize::default();
+    // SAFETY: the request writes one `Winsize`, and nothing if it fails.
+    unsafe { ioctl(1, TIOCGWINSZ, &raw mut size) };
+    match (size.columns, size.rows) {
+        (0, _) | (_, 0) => Size {
+            width: 80,
+            height: 24,
+        },
+        (width, height) => Size {
+            width: width.into(),
+            height: height.into(),
+        },
+    }
 }
 
 impl Terminal {

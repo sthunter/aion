@@ -10,7 +10,8 @@
 //! [`crate::midi`].
 //!
 //! Meanwhile, another thread loads what is saved, see [`crate::reload`]. A new
-//! pattern starts on a bar line, and is counted from there.
+//! pattern starts on a bar line, and is counted from there. What is heard when
+//! is written down in a [`Timeline`].
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -38,6 +39,7 @@ use crate::reload::{self, Given, Program, Reloader, Source, Update, Version, Wat
 use crate::report::Error;
 use crate::sclang::Limits;
 use crate::supercollider::{self, Installation, SearchEnv};
+use crate::timeline::{Bar, Timeline};
 
 /// How long before its time each voice is sent. It is longer by as much as MIDI
 /// is sent earlier than the audio.
@@ -190,6 +192,7 @@ pub struct Playback {
     version: Version,
     /// `None` to play sounds only once.
     reloader: Option<Reloader>,
+    timeline: Timeline,
 }
 
 /// Gets ready to play without opening the audio device. The diagnostics are
@@ -244,6 +247,7 @@ pub fn prepare(
         preview: request.preview,
         version,
         reloader,
+        timeline: Timeline::default(),
     };
     Ok((playback, warnings))
 }
@@ -255,6 +259,11 @@ impl Playback {
             Program::Sounds(_, false) => Material::Sound,
             Program::Sounds(_, true) => Material::Batch,
         }
+    }
+
+    /// Where to look up what is heard while it plays. Nobody has to.
+    pub fn timeline(&self) -> Timeline {
+        self.timeline.clone()
     }
 
     /// Plays until something sets `stop`, or until the sounds are over if they
@@ -311,6 +320,7 @@ impl Playback {
             loader: live.loader(),
             updates: sender,
             lines: lines.clone(),
+            timeline: self.timeline(),
             stop: stop.clone(),
         };
         let mut player = Player {
@@ -320,6 +330,7 @@ impl Playback {
             update: None,
             stop,
             lines,
+            timeline: &self.timeline,
             voices: HashMap::new(),
             started: HashSet::new(),
             releases: Vec::new(),
@@ -392,6 +403,7 @@ struct Player<'a> {
     update: Option<Update>,
     stop: &'a AtomicBool,
     lines: &'a Sender<Line>,
+    timeline: &'a Timeline,
     /// The voices that have not ended.
     voices: HashMap<i32, Voice>,
     /// Those of them that `scsynth` said it started.
@@ -512,6 +524,9 @@ impl Player<'_> {
     fn play_pattern(&mut self, mut pattern: Pattern, preview: Preview) -> Result<(), Halt> {
         // What to go on with from the next bar line.
         let mut next: Option<Pattern> = None;
+        // The pattern for the timeline, and how many there were before it.
+        let mut shown = Arc::new(check::inspect_pattern(&pattern.structure));
+        let mut revision = 0;
         // Each track's last voice.
         let mut last = vec![None; pattern.structure.tracks.len()];
         let mut start = after(now(), self.lookahead);
@@ -530,12 +545,15 @@ impl Player<'_> {
             // at once.
             let late = between(after(start, seconds(next_seconds)), now());
             if late > LOOKAHEAD {
-                start = after(start, late + self.lookahead);
+                let by = late + self.lookahead;
+                start = after(start, by);
+                self.timeline.hold_up(by, now());
                 self.warn(Diagnostic::warning(format!(
                     "playback was held up for {:.1} seconds; it goes on from where it was",
                     late.as_secs_f64()
                 )));
             }
+            self.timeline.vouch(now());
 
             while let Some((_, number, line)) =
                 upcoming.pop_front_if(|(at, ..)| between(now(), *at).is_zero())
@@ -572,6 +590,8 @@ impl Player<'_> {
                 Item::Line => {
                     if let Some(next) = next.take() {
                         self.leave_tracks(&mut last, &next, preview, time);
+                        shown = Arc::new(check::inspect_pattern(&next.structure));
+                        revision += 1;
                         pattern = next;
                         start = time;
                         position = Position::default();
@@ -585,11 +605,17 @@ impl Player<'_> {
                     }
                     let number = self.announce(time);
                     let bars = u64::from(pattern.structure.bars);
-                    let line = Line::Bar {
-                        cycle: position.bar / bars + 1,
-                        bar: (position.bar % bars) as u32 + 1,
+                    let cycle = position.bar / bars + 1;
+                    let bar = (position.bar % bars) as u32 + 1;
+                    let sent = Bar {
+                        at: time,
+                        cycle,
+                        bar,
+                        revision,
+                        pattern: shown.clone(),
                     };
-                    upcoming.push_back((time, number, line));
+                    self.timeline.add(sent, now());
+                    upcoming.push_back((time, number, Line::Bar { cycle, bar }));
                     position.bar += 1;
                     continue;
                 }
@@ -651,6 +677,9 @@ impl Player<'_> {
         }
         let difference = pattern.structure.difference(&new.structure);
         let inspected = Some(check::inspect_pattern(&new.structure));
+        // Before the lines that tell of it, so that nobody sees less than those.
+        let is_waiting = difference == Some(Difference::Structure);
+        self.timeline.wait(is_waiting);
         match difference {
             Some(Difference::Structure) => {
                 let waiting = next.as_ref().map(|next| &next.structure);
@@ -958,6 +987,8 @@ impl Player<'_> {
             if wait.is_zero() {
                 return Ok(());
             }
+            // Past that, only the caller knows whether it is too late.
+            self.timeline.vouch(now());
             let wait = due.fold(wait.min(TICK), Duration::min);
             match self.events.recv_timeout(wait) {
                 Ok(event) => self.hear(event)?,

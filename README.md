@@ -61,6 +61,29 @@ Playback follows the sample rate of the selected output (including a 44.1 kHz
 AirPlay output). Sound and pattern exports always use 48 kHz. Set
 `AION_SILENT=1` to play without being heard.
 
+### The grid
+
+In a terminal, `aion play patterns/first.js` shows one bar of the pattern below
+the shell's own output, and follows it:
+
+```text
+relay.js    126 BPM    swing 54%    bar 1/4    loop 3
+                    ^
+01 kick   ■··· ■··· ■··· ■···
+02 snare  ···· ■··· ···· ■···
+Playing   Ctrl-C stop
+```
+
+The caret is where Aion's clock is, so an output with a long delay, such as
+AirPlay, is heard later than it is shown. After you save new steps, it says
+`Reload pending` and keeps the old ones until the bar in which the new ones
+start. After a mistake, the full message is printed above the grid, and a line
+below it says what is wrong until that is mended. Ctrl-C takes the grid away and
+leaves the messages and one line about the end.
+
+It is an ordinary part of the terminal's text: you can scroll back, and a slow
+terminal skips frames without holding up the beat.
+
 ### Colors
 
 The interactive player has one palette for all your libraries. To change it,
@@ -96,9 +119,6 @@ background stay those of your terminal. `NO_COLOR` turns the colors off, and
 what they mark is still shown in text. `--plain`, `--json` and pipes never read
 the file.
 
-There is no interactive monitor yet, so no color shows so far. In a terminal the
-file is already read, and a mistake in it reported.
-
 ## For programs
 
 Every command takes `--json`. All but `play` print one line:
@@ -117,12 +137,11 @@ in that:
 
 - `--json` gives the JSON lines, whatever else is given.
 - Otherwise `--plain` gives an ordinary line log, in a terminal too. You get one
-  as well with `--once` or a batch, when `TERM` is unset, `dumb` or `unknown`,
-  and unless stdin and stdout are both a terminal that runs `aion` in the
-  foreground.
+  as well with `--sound`, when `TERM` is unset, `dumb` or `unknown`, and unless
+  stdin and stdout are both a terminal that runs `aion` in the foreground.
+- Otherwise a pattern shows as a grid.
 - A line log and the JSON lines read no input, leave the terminal as it was and
-  have no terminal control codes. There is no interactive monitor yet, so without
-  `--json` you currently always get the line log.
+  have no terminal control codes.
 
 A program or coding agent should start with `aion check --json`. To audition one
 sound without hearing it, and end by itself:

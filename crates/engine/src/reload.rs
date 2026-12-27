@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::check;
 use crate::config::{self, Config};
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, Severity};
 use crate::engines::{self, Build, Compiler, Engine};
 use crate::export;
 use crate::js::{self, Evaluation, NamedSound};
@@ -28,6 +28,7 @@ use crate::midi::{self, Port};
 use crate::pattern::Pattern;
 use crate::play::Line;
 use crate::report::Error;
+use crate::timeline::Timeline;
 
 /// How often to look at the files.
 const POLL: Duration = Duration::from_millis(10);
@@ -333,6 +334,7 @@ pub(crate) struct Player {
     pub loader: Loader,
     pub updates: Sender<Update>,
     pub lines: Sender<Line>,
+    pub timeline: Timeline,
     pub stop: Arc<AtomicBool>,
 }
 
@@ -372,7 +374,8 @@ impl Reloader {
             retry: BTreeSet::new(),
             loaded: loaded.collect(),
             changed: BTreeSet::new(),
-            failing: BTreeSet::new(),
+            failing: Failing::default(),
+            stuck: None,
             is_troubled: false,
         };
         Self { compiler, watcher }
@@ -420,6 +423,36 @@ struct News {
     problems: Vec<Diagnostic>,
 }
 
+/// Files with what is wrong with each, the latest last.
+#[derive(Default)]
+struct Failing(Vec<(String, Diagnostic)>);
+
+impl Failing {
+    fn insert(&mut self, file: String, problem: Diagnostic) {
+        self.remove(&file);
+        self.0.push((file, problem));
+    }
+
+    fn remove(&mut self, file: &str) {
+        self.0.retain(|(name, _)| name != file);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn latest(&self) -> Option<&Diagnostic> {
+        self.0.last().map(|(_, problem)| problem)
+    }
+}
+
+/// The problem that says most about an error.
+fn headline(error: &Error) -> Diagnostic {
+    let mut problems = error.diagnostics.iter();
+    let first = problems.find(|problem| problem.severity == Severity::Error);
+    first.map_or_else(|| Diagnostic::error(&error.message), Diagnostic::clone)
+}
+
 /// Knows what the files said last, and what of that plays.
 struct Watcher {
     source: Source,
@@ -461,7 +494,9 @@ struct Watcher {
     changed: BTreeSet<String>,
 
     /// The files with errors that were reported and are still there.
-    failing: BTreeSet<String>,
+    failing: Failing,
+    /// Why nothing could be compiled, while there is something in `retry`.
+    stuck: Option<Diagnostic>,
     /// Whether there was an error since all was well.
     is_troubled: bool,
 }
@@ -528,7 +563,8 @@ impl Watcher {
                 // Another save was replacing it just now, so it is read again.
                 Err(_) if Files::look(&self.source.root, [name]) != self.seen.config => {}
                 Err(error) => {
-                    self.failing.insert(config::FILE_NAME.to_owned());
+                    let name = config::FILE_NAME.to_owned();
+                    self.failing.insert(name, headline(&error));
                     news.errors.push(error);
                     has_news = true;
                 }
@@ -593,7 +629,7 @@ impl Watcher {
         self.waiting.retain(|waiting| waiting != file);
         self.skipped.remove(file);
         self.retry.remove(file);
-        self.failing.remove(&*file.to_string_lossy());
+        self.failing.remove(&file.to_string_lossy());
         self.build.engines.retain(|e| engine_file(&e.name) != file);
         self.build.diagnostics.retain(|d| !is_in(d, file));
     }
@@ -609,6 +645,7 @@ impl Watcher {
             Err(error) => {
                 self.retry.insert(file);
                 self.retry.extend(self.waiting.drain(..));
+                self.stuck = Some(headline(&error));
                 news.errors.push(error);
             }
             Ok((engine, problems)) => {
@@ -641,10 +678,9 @@ impl Watcher {
     fn keep(&mut self, file: &Path, engine: Option<Engine>, problems: &[Diagnostic]) {
         self.retry.remove(file);
         let name = file.to_string_lossy().into_owned();
-        if problems.is_empty() {
-            self.failing.remove(&name);
-        } else {
-            self.failing.insert(name);
+        match problems.first() {
+            None => self.failing.remove(&name),
+            Some(problem) => self.failing.insert(name, problem.clone()),
         }
         let Build {
             engines,
@@ -690,7 +726,7 @@ impl Watcher {
                     }
                 }
                 Err(error) => {
-                    self.failing.insert(label);
+                    self.failing.insert(label, headline(&error));
                     errors.push(error);
                 }
             },
@@ -703,7 +739,7 @@ impl Watcher {
                 let is_known = self.told.as_ref() == Some(&error);
                 if !is_early && (!is_known || self.script.as_ref().is_ok_and(uses)) {
                     self.told = Some(error.clone());
-                    self.failing.insert(label.clone());
+                    self.failing.insert(label.clone(), headline(&error));
                     for problem in problems.drain(..) {
                         if !error.diagnostics.contains(&problem) {
                             error.diagnostics.push(problem);
@@ -742,6 +778,11 @@ impl Watcher {
             return;
         }
 
+        if self.retry.is_empty() {
+            self.stuck = None;
+        }
+        let failure = self.stuck.as_ref().or(self.failing.latest());
+        player.timeline.fail(failure.cloned());
         self.is_troubled |= !errors.is_empty();
         for mut error in errors {
             error.message.push_str("; what played before goes on");

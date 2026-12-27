@@ -149,12 +149,12 @@ Only play something when the user asks for it, as it makes sound and does not
 end by itself, except with `--once`. If it reports clipping, lower `amp`. It
 warns if an engine keeps sounding after its `gate` goes to 0.
 
-The play command prints an ordinary line log when its output is redirected, with
-`--once`, for a batch, when `TERM` is unset, `dumb` or `unknown`, or when stdin
-and stdout are not both a terminal that runs it in the foreground. `--plain`
-asks for the line log in a terminal too. There is no interactive monitor yet, so
-without `--json` it currently always prints the line log. A line log and the JSON
-lines read no input and have no terminal control codes.
+In a terminal, the play command shows a pattern as a small grid that follows it.
+It prints an ordinary line log when its output is redirected, with `--sound`, when
+`TERM` is unset, `dumb` or `unknown`, or when stdin and stdout are not both a
+terminal that runs it in the foreground. `--plain` asks for the line log in a
+terminal too. A line log and the JSON lines read no input and have no terminal
+control codes.
 
 To audition one sound without hearing it, and end by itself:
 

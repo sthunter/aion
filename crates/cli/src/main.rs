@@ -15,20 +15,21 @@ use aion_engine::engines::{ParamSpec, Status, Warp};
 use aion_engine::export::{self, Bounce, Bounced, Exported, Profile};
 use aion_engine::init::{self, Initialized};
 use aion_engine::live::Preview;
+use aion_engine::osc;
 use aion_engine::pattern::Params;
-use aion_engine::play::{self, Change, Line, Playback, Reason, Reload, Request, Start};
+use aion_engine::play::{self, Change, Line, Material, Playback, Reason, Reload, Request, Start};
 use aion_engine::report::{Envelope, Error};
 use aion_engine::supercollider::SearchEnv;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
-// T-53 connects it to the player.
-#[cfg_attr(not(test), expect(dead_code))]
 mod monitor;
 mod presentation;
 mod signals;
 
+use monitor::Style;
+use monitor::live::{Desk, Monitor};
 use monitor::theme::Theme;
 use presentation::{Presentation, Terminal, Wanted};
 
@@ -37,12 +38,12 @@ audio device. `aion play --help` says how to play safely.";
 
 const PLAY_HELP: &str = "\
 Output:
-  --json prints one JSON object per line, and comes before all else. --plain
-  asks for an ordinary line log, in a terminal too. You get one as well with
-  --once or a batch, when TERM is unset, `dumb` or `unknown`, and unless stdin
+  In a terminal, a pattern shows as a small grid that follows what plays, with
+  errors above it. --json prints one JSON object per line, and comes before all
+  else. --plain asks for an ordinary line log, in a terminal too. You get one as
+  well with --sound, when TERM is unset, `dumb` or `unknown`, and unless stdin
   and stdout are both a terminal that runs aion in the foreground. A line log
   reads no input and has no terminal control codes. Ctrl-C stops playing.
-  There is no interactive monitor yet, so without --json you get a line log.
 
 For programs and coding agents:
   Start with `aion check --json`. To hear nothing and audition one sound, which
@@ -378,9 +379,8 @@ fn run_playback(wanted: Wanted, request: &Request) -> ExitCode {
         Presentation::Json => true,
         Presentation::Plain | Presentation::Monitor { .. } => false,
     };
-    // Read once, so an edit counts from the next `aion play`. The monitor will
-    // draw with it.
-    let (_theme, theme_warning) = Theme::at_startup(presentation, |name| std::env::var_os(name));
+    // Read once, so an edit counts from the next `aion play`.
+    let (theme, theme_warning) = Theme::at_startup(presentation, |name| std::env::var_os(name));
     if let Some(warning) = theme_warning {
         let _ = writeln!(std::io::stderr(), "aion: {warning}");
     }
@@ -391,7 +391,14 @@ fn run_playback(wanted: Wanted, request: &Request) -> ExitCode {
     // Until here, Ctrl-C just ends the program.
     let stop = Arc::new(AtomicBool::new(false));
     signals::stop_on_signal(&stop);
-    let (reason, printed) = play_and_print(playback, &stop, json);
+    let has_grid = matches!(presentation, Presentation::Monitor { .. })
+        && playback.material() == Material::Loop;
+    let (reason, printed) = if has_grid {
+        let style = Style::from_env(theme, |name| std::env::var_os(name));
+        play_and_draw(playback, &stop, style)
+    } else {
+        play_and_print(playback, &stop, json)
+    };
     if printed && reason != Reason::Failed {
         ExitCode::SUCCESS
     } else {
@@ -412,6 +419,23 @@ fn play_and_print(playback: Playback, stop: &Arc<AtomicBool>, json: bool) -> (Re
                 printed = false;
                 stop.store(true, Ordering::Relaxed);
             }
+        }
+        (player.join().unwrap_or(Reason::Failed), printed)
+    })
+}
+
+/// Like [`play_and_print`], but shows a grid in the terminal. Yet another thread
+/// takes in the lines, so that none pile up while the terminal is slow.
+fn play_and_draw(playback: Playback, stop: &Arc<AtomicBool>, style: Style) -> (Reason, bool) {
+    let desk = Desk::new(Monitor::new(playback.timeline(), style), osc::now);
+    let (sender, lines) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let player = scope.spawn(move || playback.run(stop.clone(), &sender));
+        scope.spawn(|| desk.listen(lines));
+        let printed = desk.draw(&mut std::io::stdout(), presentation::size);
+        if !printed {
+            // Nobody sees this any more.
+            stop.store(true, Ordering::Relaxed);
         }
         (player.join().unwrap_or(Reason::Failed), printed)
     })

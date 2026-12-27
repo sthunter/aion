@@ -14,7 +14,7 @@ fn style(unicode: bool, vars: &[(&str, &str)]) -> Style {
 }
 
 static UNICODE: LazyLock<Style> = LazyLock::new(|| style(true, &[("NO_COLOR", "1")]));
-static ASCII: LazyLock<Style> = LazyLock::new(|| style(false, &[("NO_COLOR", "1")]));
+pub(super) static ASCII: LazyLock<Style> = LazyLock::new(|| style(false, &[("NO_COLOR", "1")]));
 
 /// The text without the color codes.
 fn uncolored(line: &str) -> String {
@@ -62,7 +62,7 @@ fn track(instrument: InspectedInstrument, written: &str) -> InspectedTrack {
     }
 }
 
-fn synth(engine: &str, written: &str) -> InspectedTrack {
+pub(super) fn synth(engine: &str, written: &str) -> InspectedTrack {
     let settings = SoundSettings {
         engine: engine.to_owned(),
         params: Params::new(),
@@ -90,7 +90,7 @@ fn pattern(tracks: Vec<InspectedTrack>) -> InspectedPattern {
 
 /// Four bars with a seven-step track, ties, mapped steps, a MIDI track and two
 /// tracks of the same engine.
-fn groove() -> InspectedPattern {
+pub(super) fn groove() -> InspectedPattern {
     pattern(vec![
         synth("kick", "x... x... x... x..."),
         synth("snare", ".... x... .... m..."),
@@ -488,7 +488,7 @@ fn untrusted_text_cannot_move_the_cursor() {
     );
 }
 
-fn start() -> Start {
+pub(super) fn start() -> Start {
     Start {
         file: "relay.js".to_owned(),
         preview: Preview::Digitakt,

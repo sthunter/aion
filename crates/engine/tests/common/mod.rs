@@ -22,6 +22,7 @@ use aion_engine::live::{Preview, SILENT_VAR, bus};
 use aion_engine::osc::{self, Arg, Message, message};
 use aion_engine::play::{Line, Reason, Request, prepare};
 use aion_engine::supercollider::{SearchEnv, resolve};
+use aion_engine::timeline::Timeline;
 use aion_engine::wav::read_float;
 use tempfile::TempDir;
 
@@ -181,6 +182,7 @@ pub struct Voice {
 /// Aion, playing.
 pub struct Session {
     pub lines: Receiver<Line>,
+    pub timeline: Timeline,
     pub stop: Arc<AtomicBool>,
     pub player: Option<JoinHandle<Reason>>,
     pub relay: Option<JoinHandle<()>>,
@@ -226,6 +228,7 @@ impl Session {
         let (playback, warnings) =
             prepare(library.path(), &SearchEnv::from_process(), request).unwrap();
         assert_eq!(warnings, []);
+        let timeline = playback.timeline();
         let (sender, lines) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
@@ -265,6 +268,7 @@ impl Session {
         });
         let session = Self {
             lines,
+            timeline,
             stop,
             player: Some(player),
             relay: Some(relay),
