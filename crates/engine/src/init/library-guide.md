@@ -290,6 +290,11 @@ SynthDef(\tom, { |out = 0, amp = 0.7, seed = 0, voice = 0, gate = 1,
 - `rng(seed)` returns a function that gives numbers from 0 up to 1, the same
   series for the same seed.
 
+On an engine with `freq` and no `note` parameter, a sound or hit can set
+`note: "F1"` in place of `freq: 43.65`. Use A to G, an optional `#` or `b`,
+then the octave. A4 is 440 Hz in twelve-tone equal temperament. A hit can
+override the sound using either form. Use only one form per object.
+
 What a file exports:
 
 - a named sound is a sound, called by the export's name;
@@ -307,8 +312,8 @@ export const openHat = sound("hat", { decay: 0.5 }, { seed: 3, vary: true })
 export default pattern({ bpm: 128, bars: 2, swing: 56, seed: 1 }, [
   kick.play("x... x... x... x..."),
   openHat.play(".... ...x"),
-  sound("bass", { freq: 49 }, { duration: 0.25 }).play([
-    null, null, {}, null, null, null, { freq: 73.4, res: 0.7 }, null,
+  sound("bass", { note: "F1" }, { duration: 0.25 }).play([
+    null, null, {}, null, null, null, { note: "Gb1", res: 0.7 }, null,
   ]),
 ])
 ```

@@ -237,3 +237,36 @@ fn sclang_ends_with_the_command_even_if_that_is_killed() {
         wait_until(&format!("{name} ends"), || !is_running(pid));
     }
 }
+
+#[test]
+fn named_pitches_require_freq_without_a_native_note_and_obey_its_range() {
+    let dir = library();
+    let native = TONE
+        .replace(r"\tone", r"\native")
+        .replace("freq = 440", "freq = 440, note = 60")
+        .replace("specs: (", r"specs: (note: [0, 127, \lin, 1, 60], ");
+    let fixed = TONE.replace(r"\tone", r"\fixed").replace("freq", "pitch");
+    fs::write(dir.path().join("engines/native.scd"), native).unwrap();
+    fs::write(dir.path().join("engines/fixed.scd"), fixed).unwrap();
+    fs::write(
+        dir.path().join("main.js"),
+        r#"export const a = sound("fixed", { note: "A4" })
+export const b = sound("native", { note: 60, freq: 440 })
+export default pattern({ bpm: 120 }, [
+  b.play([{ note: "A4" }]),
+  sound("tone").play([{ note: "A8" }]),
+])"#,
+    )
+    .unwrap();
+    let output = aion(dir.path(), &["check"]);
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(text.matches("error:").count(), 3, "{text}");
+    for expected in [
+        r#"main.js:1: error: a: engine "fixed" has no parameter "freq""#,
+        r#"main.js:4: error: track 1, step 1: engine "native" has a numeric note"#,
+        "main.js:5: error: track 2, step 1: freq is 7040, outside the range",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}

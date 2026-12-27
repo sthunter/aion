@@ -331,7 +331,14 @@ impl<'a> Problems<'a> {
                 let origin = track.origin.as_ref();
                 let engine = &sound.engine;
                 let source = (file, evaluation);
-                self.check_params(source, &label, engine, params, origin, "play");
+                self.check_params(
+                    source,
+                    &label,
+                    engine,
+                    (params, track.named_pitches[step]),
+                    origin,
+                    "play",
+                );
             }
         }
     }
@@ -341,7 +348,14 @@ impl<'a> Problems<'a> {
         let origin = sound.origin.as_ref();
         let engines = &self.build.engines;
         if engines.iter().any(|engine| *engine.name == *sound.engine) {
-            self.check_params(source, label, &sound.engine, &sound.params, origin, "sound");
+            self.check_params(
+                source,
+                label,
+                &sound.engine,
+                (&sound.params, sound.named_pitch),
+                origin,
+                "sound",
+            );
             return;
         }
         let known = list(engines.iter().map(|engine| engine.name.as_str()));
@@ -362,7 +376,7 @@ impl<'a> Problems<'a> {
         source: (&str, &Evaluation),
         label: &str,
         engine: &str,
-        params: &Params,
+        (params, named_pitch): (&Params, bool),
         origin: Option<&'a Origin>,
         function: &str,
     ) {
@@ -373,6 +387,9 @@ impl<'a> Problems<'a> {
         };
         for (name, value) in params {
             let problem = match specs.get(name) {
+                _ if name == "freq" && named_pitch && specs.contains_key("note") => format!(
+                    "engine {engine:?} has a numeric note parameter; it cannot use note names"
+                ),
                 Some(spec) if spec.contains(*value) => continue,
                 Some(spec) => format!(
                     "{name} is {value}, outside the range of {} to {} in engine {engine:?}",

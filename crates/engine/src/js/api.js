@@ -42,13 +42,38 @@
     return prototype === Object.prototype || prototype === null;
   };
 
-  // Returns [name, value] pairs.
+  const pitchHz = (note, where) => {
+    const match = /^([A-G])([#b]?)(-?[0-9]+)$/.exec(note);
+    if (!match) {
+      throw new TypeError(`${where}: invalid note ${show(note)}; try F1, F#1 or Gb1`);
+    }
+    const [, letter, accidental, octave] = match;
+    const semitone = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 }[letter];
+    const offset = accidental === "#" ? 1 : accidental === "b" ? -1 : 0;
+    const hz = 440 * 2 ** ((Number(octave) - 4) + (semitone + offset - 9) / 12);
+    if (!Number.isFinite(hz) || hz <= 0) {
+      throw new TypeError(`${where}: note ${show(note)} is outside the frequency range`);
+    }
+    return hz;
+  };
+
+  // A third entry marks a converted pitch for validation against engine specs.
   const readParams = (params, where) => {
     if (!isPlainObject(params)) {
       throw new TypeError(`${where} must be an object of numbers, got ${show(params)}`);
     }
     const entries = Object.entries(params);
-    for (const [name, value] of entries) {
+    for (const entry of entries) {
+      const [name, value] = entry;
+      if (name === "note" && typeof value === "string") {
+        if (entries.some(([key]) => key === "freq")) {
+          throw new TypeError(`${where}: use either note or freq, not both`);
+        }
+        entry[0] = "freq";
+        entry[1] = pitchHz(value, where);
+        entry.push(true);
+        continue;
+      }
       if (!Number.isFinite(value)) {
         throw new TypeError(`${where}: ${name} must be a finite number, got ${show(value)}`);
       }
