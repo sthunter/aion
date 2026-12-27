@@ -203,7 +203,7 @@ fn everything_the_guide_shows_works() {
     assert_eq!(examples.len(), 1);
     fs::write(root.join("engines/tom.scd"), examples[0]).unwrap();
     let scripts = blocks(&guide, "js");
-    assert_eq!(scripts.len(), 3);
+    assert_eq!(scripts.len(), 4);
     for (index, script) in scripts.iter().enumerate() {
         fs::write(root.join(format!("patterns/guide{index}.js")), script).unwrap();
     }

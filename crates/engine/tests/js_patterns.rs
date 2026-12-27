@@ -689,7 +689,7 @@ fn a_correct_line_is_not_replaced_by_another_call() {
         ("kick['play'](\n  'q'\n)", 3, "unknown step"),
         ("sound('a').play('x'); sound(\n  1)", 3, "engine must be"),
         (
-            "kick.play('x'); kick\n  .play(\n  'é', 'q')",
+            "kick.play('x'); kick\n  .play(\n  'é', { q: {} })",
             4,
             "unknown step",
         ),
@@ -711,7 +711,7 @@ fn calling_something_that_is_not_a_function_reports_where_the_call_starts() {
 #[test]
 fn comments_strings_and_local_variables_are_not_mistaken_for_the_line() {
     assert_problem(
-        "const k = sound('k')\nk.play(\n  // same as play(\"x...\")\n  /* play( */ 'q', 'play(', `play(${1}`,\n)",
+        "const k = sound('k')\nk.play(\n  // same as play(\"x...\")\n  /* play( */ 'q', {}, 'play(', `play(${1}`,\n)",
         2,
         "unknown step",
     );
@@ -897,5 +897,66 @@ fn invalid_pitches_report_the_sound_or_hit() {
         "sound('bass').play([{ note: 'A9999' }])",
         1,
         "outside the frequency range",
+    );
+}
+
+#[test]
+fn symbol_hits_repeat_like_array_overrides() {
+    let play = |steps: &str| {
+        eval_pattern(&format!(
+            r#"
+const bass = sound("bass", {{ cutoff: 300 }})
+export default pattern({{ bpm: 120 }}, [bass.play({steps})])
+"#
+        ))
+    };
+    let mapped = play(r#"".fF.", { f: { note: "F1" }, F: { note: "F2", cutoff: 470 } }"#);
+    let array = play(r#"[null, { note: "F1" }, { note: "F2", cutoff: 470 }, null]"#);
+    assert_eq!(mapped.events.len(), 8);
+    assert_eq!(times(&mapped), times(&array));
+    for (hit, expected) in mapped.events.iter().zip(&array.events) {
+        assert_eq!(hit.overrides, expected.overrides);
+        assert_eq!(hit.params(), expected.params());
+    }
+    let mixed = play("'x. 🎧', { '🎧': { cutoff: 500 } }");
+    assert!(mixed.events[0].overrides.is_empty());
+    assert_eq!(mixed.events[1].step, 2);
+}
+
+#[test]
+fn symbol_errors_identify_bad_keys_and_overrides() {
+    for key in ["x", ".", " ", "\\t", "|", "-"] {
+        assert_problem(
+            &format!("sound('bass').play('x', {{ '{key}': {{}} }})"),
+            1,
+            "is reserved",
+        );
+    }
+    for (args, message) in [
+        ("'x', []", "symbols must be an object"),
+        ("[{}], {}", "requires a sound and a step string"),
+        ("'x', { '': {} }", "exactly one character"),
+        ("'x', { ff: {} }", "exactly one character"),
+        (
+            "'fF', { f: {} }",
+            r#"unknown step character "F" at position 2"#,
+        ),
+        ("'x', { f: null }", r#"symbol "f" must be an object"#),
+        ("'f', { f: { note: 'H1' } }", r#"symbol "f": invalid note"#),
+        (
+            "'f', { f: { cutoff: false } }",
+            r#"symbol "f": cutoff must be a finite number"#,
+        ),
+    ] {
+        assert_problem(
+            &format!("const bass = sound('bass')\nbass.play({args})"),
+            2,
+            message,
+        );
+    }
+    assert_problem(
+        "midi(1).play('a', { a: {} })",
+        1,
+        "requires a sound and a step string",
     );
 }
