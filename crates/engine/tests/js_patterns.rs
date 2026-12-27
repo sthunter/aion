@@ -849,3 +849,53 @@ fn the_default_export_must_be_a_pattern() {
 
 const PINNED_SEEDS: [u32; 2] = [10973689, 2413390];
 const PINNED_RNG: [f64; 3] = [0.45416540713928677, 0.15395221600293263, 0.623297922929989];
+
+#[test]
+fn named_pitches_are_frequencies_before_overrides_are_merged() {
+    let evaluation = eval(
+        r#"
+export const bass = sound("bass", { note: "F1" })
+export default pattern({ bpm: 120 }, [
+  sound("bass", { freq: 55 }).play([{ note: "Gb1" }, { note: "F#1" }, {}]),
+  bass.play([{ freq: 110 }]),
+  sound("native", { note: 42, freq: 220 }).play([{ note: 45 }]),
+])
+"#,
+    );
+    let base = &evaluation.sounds[0].sound.params;
+    assert_eq!(base.len(), 1);
+    assert!((base["freq"] - 43.65).abs() < 0.01);
+    let events = evaluation.pattern.unwrap().events;
+    let flat = events[0].params();
+    assert!((flat["freq"] - 46.25).abs() < 0.01);
+    assert_eq!(flat, events[3].params());
+    assert_eq!(events[6].params(), params(&[("freq", 55.)]));
+    assert_eq!(events[1].params(), params(&[("freq", 110.)]));
+    assert_eq!(events[2].params(), params(&[("freq", 220.), ("note", 45.)]));
+}
+
+#[test]
+fn invalid_pitches_report_the_sound_or_hit() {
+    for name in ["H1", "F##1", "A", "C1x", "440", ""] {
+        assert_problem(
+            &format!("\nsound('bass', {{ note: '{name}' }})"),
+            2,
+            "invalid note",
+        );
+    }
+    assert_problem(
+        "sound('bass', { note: 'A4', freq: 440 })",
+        1,
+        "either note or freq",
+    );
+    assert_problem(
+        "const s = sound('bass')\ns.play([{}, { freq: 220, note: 'A3' }])",
+        2,
+        "step 2: use either note or freq",
+    );
+    assert_problem(
+        "sound('bass').play([{ note: 'A9999' }])",
+        1,
+        "outside the frequency range",
+    );
+}

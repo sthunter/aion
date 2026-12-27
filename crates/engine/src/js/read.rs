@@ -71,7 +71,7 @@ impl<'a> Reader<'a> {
     fn list<'js, T: FromJs<'js>, R>(
         &self,
         array: Array<'js>,
-        read: impl Fn(T) -> Result<R>,
+        mut read: impl FnMut(T) -> Result<R>,
     ) -> Result<Vec<R>> {
         array
             .iter::<T>()
@@ -95,9 +95,11 @@ impl<'a> Reader<'a> {
             return Ok(known.clone());
         }
         self.count(ITEM_BYTES)?;
+        let (params, named_pitch) = self.params(sound.get("params")?)?;
         let read = Sound {
             engine: Arc::from(self.text(sound.get("engine")?)?),
-            params: Arc::new(self.params(sound.get("params")?)?),
+            params,
+            named_pitch,
             duration: sound.get("duration")?,
             seed: seed(sound)?,
             vary: sound.get("vary")?,
@@ -127,12 +129,18 @@ impl<'a> Reader<'a> {
             swing: pattern.get("swing")?,
             seed: seed(pattern)?,
             tracks: self.list(pattern.get("tracks")?, |track: Object| {
+                let steps = self.list(track.get("steps")?, |step: Option<Array>| match step {
+                    None => Ok((None, false)),
+                    Some(entries) => {
+                        let (params, named) = self.params(entries)?;
+                        Ok((Some(params), named))
+                    }
+                })?;
+                let (steps, named_pitches) = steps.into_iter().unzip();
                 Ok(Track {
                     instrument: self.instrument(&track)?,
-                    steps: self.list(track.get("steps")?, |step: Option<Array>| {
-                        step.map(|params| self.params(params).map(Arc::new))
-                            .transpose()
-                    })?,
+                    steps,
+                    named_pitches,
                     origin: self.origin(&track)?,
                 })
             })?,
@@ -153,11 +161,13 @@ impl<'a> Reader<'a> {
         }))
     }
 
-    fn params(&self, entries: Array) -> Result<Params> {
+    fn params(&self, entries: Array) -> Result<(Arc<Params>, bool)> {
+        let mut named_pitch = false;
         let entries = self.list(entries, |entry: Array| {
+            named_pitch |= entry.len() == 3;
             Ok((self.text(entry.get(0)?)?, entry.get(1)?))
         })?;
-        Ok(entries.into_iter().collect())
+        Ok((Arc::new(entries.into_iter().collect()), named_pitch))
     }
 }
 

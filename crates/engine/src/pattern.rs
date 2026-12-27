@@ -34,6 +34,7 @@ pub struct Origin {
 pub struct Sound {
     pub engine: Arc<str>,
     pub params: Arc<Params>,
+    pub(crate) named_pitch: bool,
     /// Seconds until release. `None` lets the sound ring until it ends.
     pub duration: Option<f64>,
     pub seed: i64,
@@ -66,6 +67,8 @@ pub struct Track {
     /// rest, and a hit holds its overrides: parameters of the sound, or `note`
     /// and `velocity` as whole numbers in the range of MIDI.
     pub steps: Vec<Option<Arc<Params>>>,
+    /// Whether each step used a note name, for engine validation only.
+    pub(crate) named_pitches: Vec<bool>,
     /// The call of `play`.
     pub origin: Option<Origin>,
 }
@@ -127,6 +130,7 @@ impl Sound {
         let Sound {
             engine,
             params,
+            named_pitch: _,
             duration,
             seed,
             vary,
@@ -223,6 +227,7 @@ impl Structure {
             let Track {
                 instrument,
                 steps,
+                named_pitches: _,
                 origin: _,
             } = old;
             if *steps != new.steps {
