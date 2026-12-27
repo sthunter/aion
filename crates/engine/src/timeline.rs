@@ -94,12 +94,14 @@ impl Transport {
     }
 
     /// Stops before a step that nothing was sent for yet, and ends all sound
-    /// there. The timeline says when that has happened.
+    /// there. A MIDI device is stopped there too, by as much later or earlier as
+    /// `midi_offset_ms` says. The timeline says when that has happened.
     pub fn pause(&self) {
         self.0.state().is_pause_wanted = true;
     }
 
-    /// Goes on with the step that it stopped before.
+    /// Goes on with the step that it stopped before. A MIDI device is told to
+    /// continue, not to start, and has to keep its own position for that.
     pub fn resume(&self) {
         self.0.state().is_pause_wanted = false;
     }

@@ -217,3 +217,11 @@ lower and 72 an octave higher.
 If the Digitakt is heard before or after Aion's sounds, set `midi_offset_ms` in
 `aion.json`, from -200 to 200. A positive number sends all MIDI later, and a
 negative one sends it earlier. Start `aion play` again after changing it.
+
+When a pattern is paused, Aion ends its notes, sends MIDI Stop and then no more
+clock. When the same pattern goes on, Aion sends Continue and the clock pulse
+that comes next. It sends Start only for a pattern that plays from its beginning,
+such as one that you saved during the pause. So a sequencer that follows Aion
+has to honor Continue to go on from its own position. One that takes it for
+Start, or ignores it, is out of step from then on. MIDI devices do not answer
+these messages, so Aion cannot tell whether one was followed.

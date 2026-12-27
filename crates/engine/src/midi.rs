@@ -1,9 +1,14 @@
-//! Sending notes, clock, start and stop to a MIDI port.
+//! Sending notes, clock, start, continue and stop to a MIDI port.
 //!
 //! Everything is handed to CoreMIDI a moment ahead with the exact time to send
 //! it at, so how promptly this program runs does not matter to the beat. Only a
 //! moment, because nothing can be taken back after that: a stop has to come
 //! last.
+//!
+//! A pause is a stop too. A device keeps its position then, which is the last
+//! pulse that it got. Continue tells it to go on from there with the next pulse,
+//! while start puts it back to the beginning. There are no answers over MIDI, so
+//! nobody here can know whether a device did what it was told.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
@@ -25,8 +30,8 @@ pub const PULSES_PER_BAR: u32 = 24 * STEPS_PER_BAR / 4;
 /// How long ahead messages are handed to CoreMIDI.
 const HANDOFF: Duration = Duration::from_millis(10);
 
-/// How long the start comes before the first pulse, which is the first beat, so
-/// that the device is ready for it.
+/// How long a start or continue comes before what it is for, so that the device
+/// is ready for it. After a start, the first pulse is the first beat.
 const START_AHEAD: Duration = Duration::from_millis(1);
 
 /// How long the port stays open after the last message.
@@ -36,6 +41,7 @@ const NOTE_OFF: u8 = 0x80;
 const NOTE_ON: u8 = 0x90;
 const CLOCK: u8 = 0xf8;
 const START: u8 = 0xfa;
+const CONTINUE: u8 = 0xfb;
 const STOP: u8 = 0xfc;
 
 /// A MIDI port that notes can be sent to.
@@ -114,6 +120,7 @@ fn keep_up_to_date() {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Action {
     Start,
+    Continue,
     Pulse,
     Note {
         /// From 0.
@@ -123,7 +130,7 @@ enum Action {
         /// How long the note lasts, in OSC time.
         length: u64,
     },
-    /// Ends all notes too.
+    /// Ends all notes, and stops the device if it runs.
     Stop,
 }
 
@@ -171,7 +178,7 @@ impl Output {
         })
     }
 
-    /// Whether the device was started and not stopped since.
+    /// Whether the device was told to run, and not to stop since.
     pub fn is_running(&self) -> bool {
         self.running
     }
@@ -180,6 +187,14 @@ impl Output {
     pub fn start(&mut self, time: u64) {
         self.running = true;
         self.send(earlier(time, START_AHEAD), Action::Start);
+    }
+
+    /// Lets a device that was stopped go on from where it is. Nothing may come
+    /// before `time`, and the next pulse has to be the one after the last that it
+    /// got.
+    pub fn go_on(&mut self, time: u64) {
+        self.running = true;
+        self.send(earlier(time, START_AHEAD), Action::Continue);
     }
 
     pub fn pulse(&self, time: u64) {
@@ -198,7 +213,9 @@ impl Output {
     }
 
     /// Stops the device and ends all notes. What was to come at `time` or later
-    /// is left out. If `time` is over, this happens as soon as possible.
+    /// is left out, a start or an earlier request to stop too. If `time` is over,
+    /// this happens as soon as possible. A device that does not run by then is not
+    /// told anything.
     pub fn stop(&mut self, time: u64) {
         self.running = false;
         self.send(time, Action::Stop);
@@ -301,6 +318,8 @@ struct Queue {
     count: u64,
     /// When the notes that sound end, by channel and note.
     sounding: HashMap<(u8, u8), u64>,
+    /// Whether the device was started, by the messages that were taken.
+    is_running: bool,
     /// The time of the last message that was taken.
     last: u64,
 }
@@ -313,6 +332,7 @@ impl Queue {
             actions: BTreeMap::new(),
             count: 0,
             sounding: HashMap::new(),
+            is_running: false,
             last: 0,
         }
     }
@@ -364,7 +384,14 @@ impl Queue {
                 break;
             };
             match action {
-                Action::Start => push(&[START]),
+                Action::Start => {
+                    self.is_running = true;
+                    push(&[START]);
+                }
+                Action::Continue => {
+                    self.is_running = true;
+                    push(&[CONTINUE]);
+                }
                 Action::Pulse => push(&[CLOCK]),
                 Action::Note {
                     channel,
@@ -384,7 +411,9 @@ impl Queue {
                     for key in left {
                         push(&off(key));
                     }
-                    push(&[STOP]);
+                    if std::mem::take(&mut self.is_running) {
+                        push(&[STOP]);
+                    }
                 }
             }
         }
@@ -495,17 +524,51 @@ mod tests {
     #[test]
     fn a_stop_ends_notes_and_drops_what_was_to_come() {
         let mut queue = Queue::new(BASE);
+        queue.add(BASE + 9, Action::Start);
         for time in [10, 20, 30, 40] {
             queue.add(BASE + time, Action::Pulse);
         }
         queue.add(BASE + 20, note(60, 100));
-        assert_eq!(taken(&mut queue, 25).len(), 3);
+        assert_eq!(taken(&mut queue, 25).len(), 4);
         // Not before what was sent already.
         queue.add(BASE + 5, Action::Stop);
         assert_eq!(
             taken(&mut queue, 1000),
             [(20, vec![0x82, 60, 0]), (20, vec![STOP])]
         );
+    }
+
+    #[test]
+    fn an_earlier_stop_replaces_a_later_one() {
+        for (second, at) in [(20, 20), (40, 30)] {
+            let mut queue = Queue::new(BASE);
+            queue.add(BASE + 10, Action::Start);
+            queue.add(BASE + 10, note(60, 100));
+            queue.add(BASE + 30, Action::Stop);
+            queue.add(BASE + second, Action::Stop);
+            let messages = taken(&mut queue, 1000);
+            assert_eq!(
+                messages[2..],
+                [(at, vec![0x82, 60, 0]), (at, vec![STOP])],
+                "{second}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_was_to_start_the_device_is_dropped_by_a_stop() {
+        for action in [Action::Start, Action::Continue] {
+            let mut queue = Queue::new(BASE);
+            queue.add(BASE + 1, Action::Start);
+            queue.add(BASE + 2, Action::Stop);
+            assert_eq!(taken(&mut queue, 5).len(), 2);
+            queue.add(BASE + 20, action);
+            queue.add(BASE + 21, Action::Pulse);
+            queue.add(BASE + 21, note(60, 100));
+            queue.add(BASE + 10, Action::Stop);
+            // It still stands, so it is not told again.
+            assert_eq!(taken(&mut queue, 1000), []);
+        }
     }
 
     #[test]
