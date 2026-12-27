@@ -64,7 +64,7 @@ pub enum Instrument {
 pub struct Track {
     pub instrument: Instrument,
     /// The steps as written, before repeating to fill the cycle: `None` is a
-    /// rest, and a hit holds its overrides: parameters of the sound, or `note`
+    /// rest, and a hit holds its overrides: sound parameters and gate, or `note`
     /// and `velocity` as whole numbers in the range of MIDI.
     pub steps: Vec<Option<Arc<Params>>>,
     /// Whether each step used a note name, for engine validation only.
@@ -199,10 +199,49 @@ pub struct Event {
 impl Pattern {
     pub fn new(structure: Structure) -> Self {
         let (events, notes) = structure.events();
-        Self {
+        let mut pattern = Self {
             structure,
             events,
             notes,
+        };
+        // Without compiled specs, duration is shorthand for a gate.
+        pattern.resolve_durations(|_| false);
+        pattern
+    }
+
+    /// Resolve from the written steps so reloading an engine can change the
+    /// meaning of duration. Repeated hits share the same stripped controls.
+    pub(crate) fn resolve_durations(&mut self, native: impl Fn(&str) -> bool) {
+        let mut hits = BTreeMap::new();
+        for (index, track) in self.structure.tracks.iter().enumerate() {
+            let Some(sound) = track.sound() else { continue };
+            let native_duration = native(&sound.engine);
+            for (step, params) in track.steps.iter().enumerate() {
+                let Some(params) = params else { continue };
+                if !params.contains_key("duration") && !params.contains_key("gate") {
+                    continue;
+                }
+                let mut controls = (**params).clone();
+                let gate = controls.remove("gate");
+                let duration = if native_duration {
+                    None
+                } else {
+                    controls.remove("duration")
+                };
+                hits.insert(
+                    (index, step),
+                    (Arc::new(controls), gate.or(duration).or(sound.duration)),
+                );
+            }
+        }
+        if hits.is_empty() {
+            return;
+        }
+        for event in &mut self.events {
+            let step = event.step as usize % self.structure.tracks[event.track].steps.len();
+            if let Some(hit) = hits.get(&(event.track, step)) {
+                (event.overrides, event.duration) = hit.clone();
+            }
         }
     }
 }

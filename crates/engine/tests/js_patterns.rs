@@ -992,3 +992,36 @@ fn multiline_tracks_report_empty_steps_and_bad_characters() {
         r#"unknown step character "?" at position 9"#,
     );
 }
+
+#[test]
+fn hit_gates_do_not_change_the_next_hit_or_its_controls() {
+    for steps in [
+        "[{ duration: 0.125, amp: 0.3 }, {}]",
+        "'ax', { a: { duration: 0.125, amp: 0.3 } }",
+    ] {
+        let pattern = eval_pattern(&format!(
+            "export default pattern({{ bpm: 120 }}, [
+            sound('bass', {{}}, {{ duration: 0.25 }}).play({steps}),
+        ])"
+        ));
+        assert_eq!(pattern.events.len(), 16);
+        for pair in pattern.events.as_chunks::<2>().0 {
+            assert_eq!(pair[0].duration, Some(0.125));
+            assert_eq!(pair[0].params(), Params::from([("amp".into(), 0.3)]));
+            assert_eq!(pair[1].duration, Some(0.25));
+            assert!(pair[1].params().is_empty());
+        }
+    }
+    for (steps, expected) in [
+        ("[{ duration: Infinity }]", "step 1: duration must be"),
+        ("'a', { a: { duration: null } }", "duration must be"),
+        ("[{ gate: 0 }]", "step 1: gate must be"),
+        ("'a', { a: { gate: -1 } }", "gate must be"),
+    ] {
+        assert_problem(
+            &format!("const bass = sound('bass')\nbass.play({steps})"),
+            2,
+            expected,
+        );
+    }
+}

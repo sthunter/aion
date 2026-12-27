@@ -662,3 +662,64 @@ fn a_unicode_alias_keeps_the_earlier_pattern_export() {
     assert!(error.message.contains("exports/ss-pattern.wav exists"));
     assert_eq!(fs::read(wav).unwrap(), b"original");
 }
+
+#[test]
+fn per_hit_gates_match_live_releases_and_preserve_native_duration() {
+    let dir = common::library(
+        "export default pattern({ bpm: 240 }, [
+        sound('beep', { frames: 90000 }, { duration: 0.25 }).play('a....x..........', {
+            a: { duration: 0.125 },
+        }),
+        sound('native', {}, { duration: 0.25 }).play([
+            ...Array(10).fill(null), { duration: 0, gate: 0.125 }, null, null,
+            { duration: 0.5 }, null, null,
+        ]),
+    ])",
+    );
+    fs::write(dir.path().join("engines/beep.scd"), BEEP).unwrap();
+    let native = BEEP
+        .replace(r"\beep", r"\native")
+        .replace("frames = 4800", "frames = 90000, duration = 1")
+        .replace("specs: (", "specs: (duration: [0, 1], ")
+        .replace("DC.ar(amp)", "DC.ar(amp * (1 - duration))");
+    fs::write(dir.path().join("engines/native.scd"), native).unwrap();
+
+    let mut session = Session::start(&dir, &request(Preview::Stereo));
+    session.wait_for_bar((3, 1));
+    session.finish(Reason::Interrupted);
+    let (_, samples) = bounce(dir.path(), STEREO);
+    let spans = sounding(&samples);
+    assert_eq!(spans.len(), 4, "{spans:?}");
+    let voices = session.voices();
+    assert_eq!(voices[2].controls["duration"], 0.0);
+    assert_eq!(voices[3].controls["duration"], 0.5);
+    for (i, expected) in [0.125, 0.25, 0.125, 0.25].into_iter().enumerate() {
+        let voice = &voices[i];
+        let [release] = session.release_of(voice)[..] else {
+            panic!("{voice:?}")
+        };
+        let live = common::apart(voice.due, release);
+        assert!((live - expected).abs() < 1e-6);
+        let (start, end) = spans[i];
+        // EnvGen adds a 5 ms tail. Allow two control blocks of rounding.
+        let exported = (end - start) as f64 / RATE as f64;
+        assert!((exported - live - 0.005).abs() < 0.003, "{spans:?}");
+    }
+}
+
+#[test]
+fn nonpositive_gate_shorthand_reports_the_play_call() {
+    let dir = pattern_library(
+        "export default pattern({ bpm: 120 }, [
+        sound('beep').play([{ duration: 0 }]),
+    ])",
+    );
+    let error = try_bounce(dir.path(), ONCE).unwrap_err();
+    let diagnostic = &error.diagnostics[0];
+    assert_eq!(diagnostic.file.as_deref(), Some("main.js"));
+    assert_eq!(diagnostic.line, Some(2));
+    assert!(
+        diagnostic.message.contains("step 1: duration must be"),
+        "{diagnostic:?}"
+    );
+}

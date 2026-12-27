@@ -298,13 +298,18 @@ On an engine with `freq` and no `note` parameter, a sound or hit can set
 then the octave. A4 is 440 Hz in twelve-tone equal temperament. A hit can
 override the sound using either form. Use only one form per object.
 
-Here the uppercase hit plays an octave higher and changes the cutoff.
+Set `duration` on an array hit or a symbol to release that hit after a
+positive number of seconds. The next hit inherits the sound's duration.
+If the engine has a parameter named `duration`, it keeps that meaning.
+Use `gate` for seconds on that hit, as in `{ duration: 2, gate: 0.1 }`.
+
+Here the uppercase hit plays an octave higher with a shorter gate and a higher cutoff.
 The four steps repeat across the bar.
 
 ```js
-const bass = sound("bass")
+const bass = sound("bass", {}, { duration: 0.2 })
 export default pattern({ bpm: 120 }, [
-  bass.play(".fF.", { f: { note: "F1" }, F: { note: "F2", cutoff: 470 } }),
+  bass.play(".fF.", { f: { note: "F1" }, F: { note: "F2", cutoff: 470, duration: 0.08 } }),
 ])
 ```
 

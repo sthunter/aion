@@ -72,7 +72,7 @@ pub fn export_pattern(
 ) -> Result<(Bounced, Vec<Diagnostic>), Error> {
     let config = Config::load(root)?;
     let target = target_level(&config)?;
-    let evaluation = js::evaluate(root, file)?;
+    let mut evaluation = js::evaluate(root, file)?;
     let label = file.display().to_string();
     let Some(pattern) = &evaluation.pattern else {
         let message = format!(
@@ -116,6 +116,9 @@ pub fn export_pattern(
     let (installation, diagnostics) = supercollider::locate(&config, env)?;
     let build = Compiler::new(root, &installation, Limits::default()).build()?;
     check_engines(&label, &evaluation, pattern, &build)?;
+    let mut resolved = evaluation.pattern.take().unwrap();
+    check::resolve_durations(&mut resolved, &build);
+    let pattern = &resolved;
 
     let total = frames(seconds);
     // Where the last voices are no longer followed.
