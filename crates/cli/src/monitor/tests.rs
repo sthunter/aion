@@ -227,6 +227,14 @@ Reload pending  starts at the next bar";
         large.last().unwrap(),
         "Reload pending  starts at the next bar"
     );
+    let paused = View {
+        paused: true,
+        ..view
+    };
+    assert_eq!(
+        frame(&paused, LARGE, *UNICODE).last().unwrap(),
+        "Reload pending  starts at bar 1 on resume"
+    );
 }
 
 #[test]

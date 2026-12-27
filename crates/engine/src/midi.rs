@@ -15,7 +15,7 @@ use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
 use coremidi::{Client, Destination, Destinations, OutputPort, PacketBuffer};
 
 use crate::config::FILE_NAME;
-use crate::osc::{after, between, now};
+use crate::osc::{after, between, earlier, now};
 use crate::pattern::STEPS_PER_BAR;
 use crate::report::Error;
 
@@ -229,10 +229,6 @@ impl Drop for Output {
             let _ = thread.join();
         }
     }
-}
-
-fn earlier(time: u64, by: Duration) -> u64 {
-    time.wrapping_sub(after(0, by))
 }
 
 /// The way to the port, on a thread of its own.

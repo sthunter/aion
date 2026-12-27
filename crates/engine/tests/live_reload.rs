@@ -6,17 +6,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use aion_engine::diagnostic::Diagnostic;
-use aion_engine::js;
 use aion_engine::live::Preview;
 use aion_engine::osc::{self, Arg, message};
 use aion_engine::pattern::Pattern;
 use aion_engine::play::{Change, Line, Reason, Reload, Request};
 use aion_engine::report::Error;
+use aion_engine::timeline::{Moment, Phase};
 use common::*;
 use tempfile::TempDir;
 
@@ -33,10 +32,6 @@ fn replace(library: &TempDir, file: &str, text: &str) {
     let new = path.with_extension("new");
     fs::write(&new, text).unwrap();
     fs::rename(new, path).unwrap();
-}
-
-fn sleep(milliseconds: u64) {
-    std::thread::sleep(Duration::from_millis(milliseconds));
 }
 
 /// Another client of the `scsynth` that a session plays with.
@@ -124,11 +119,6 @@ fn with_id(voices: &[Voice], id: f64) -> Vec<&Voice> {
     voices
         .filter(|v| v.controls.get("id") == Some(&id))
         .collect()
-}
-
-fn evaluated(library: &TempDir) -> Pattern {
-    let evaluation = js::evaluate(library.path(), Path::new("main.js")).unwrap();
-    evaluation.pattern.unwrap()
 }
 
 /// Checks that voices are the hits of these patterns, one pattern after another,
@@ -610,6 +600,286 @@ fn whenever_it_is_saved_the_timeline_shows_what_is_heard() {
             .iter()
             .find(|voice| apart(at, voice.due).abs() < 1e-6);
         assert_eq!(first.unwrap().controls["id"], id);
+    }
+}
+
+/// Bars of 2 seconds. The last hit of the second track is on a step that is not
+/// on the beat.
+fn paused_text(id: u32, steps: &str) -> String {
+    format!(
+        "export default pattern({{ bpm: 120, bars: 2, swing: 60 }}, [
+            sound('hold', {{ id: {id} }}).play('{steps}'),
+            sound('hold', {{ id: 500 }}).play('.... ...x'),
+        ])"
+    )
+}
+
+/// Pauses in the second bar, before step 26.
+#[track_caller]
+fn pause_in_bar_2(session: &Session) {
+    session.wait_for_step(1, 9.4);
+    session.transport().pause();
+    assert_eq!(session.wait_for_pause().0, 26);
+}
+
+/// Fails if anything but errors and reloads happens.
+#[track_caller]
+fn assert_stays_paused(session: &Session, count: usize) {
+    sleep(400);
+    assert_eq!(session.lines.try_iter().next(), None);
+    assert_eq!(session.voices().len(), count);
+    assert_eq!(session.phase(), Phase::Paused);
+}
+
+#[test]
+fn a_parameter_that_is_saved_while_paused_plays_from_the_next_step() {
+    let library = library(&paused_text(1, "x... x--- .x.. x-.."));
+    let before = evaluated(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    pause_in_bar_2(&session);
+    let count = session.voices().len();
+    // Two saves, of which the last one counts.
+    for id in [2, 3] {
+        save(&library, "main.js", &paused_text(id, "x... x--- .x.. x-.."));
+        assert_eq!(session.next_reload().change, Change::Parameter);
+        assert_stays_paused(&session, count);
+        let moment = session.timeline.look(osc::now());
+        assert!(!moment.pending);
+        assert_eq!(count_of(&moment), 26);
+    }
+    session.resume(26);
+    let lines = session.wait_for_bar((2, 1));
+    // Bar 2 is not told again.
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    session.finish(Reason::Interrupted);
+    let after = evaluated(&library);
+    let voices = session.voices();
+    let (old, new) = voices.split_at(count);
+    assert_continues(old, &before, &[]);
+    // The rest of the cycle, with the new value.
+    let rest = after.events.iter().chain(&after.events);
+    let rest: Vec<_> = rest.skip(count).collect();
+    assert!(new.len() >= 3);
+    for (voice, event) in new.iter().zip(rest) {
+        assert_eq!(voice.controls["id"], event.params()["id"]);
+        assert_eq!(voice.controls["seed"] as u32, event.synth_seed(1));
+        let time = apart(new[0].due, voice.due);
+        let first = &after.events[count % after.events.len()];
+        let cycle = after.structure.cycle_seconds();
+        let expected = (event.time - first.time).rem_euclid(cycle);
+        assert!((time - expected).abs() < 1e-6, "{time}: {expected}");
+    }
+}
+
+/// The step that is shown, counted over all cycles.
+fn count_of(moment: &Moment) -> u64 {
+    let (bar, step) = moment.heard.as_ref().unwrap();
+    count(bar, *step)
+}
+
+#[test]
+fn a_pattern_that_is_saved_while_paused_starts_with_bar_1_on_resume() {
+    // The new one has more tracks, other steps, and another length.
+    let library = library(&paused_text(1, "x... x--- .x.. x-.."));
+    let before = evaluated(&library);
+    for preview in [Preview::Digitakt, Preview::Stereo] {
+        save(&library, "main.js", &paused_text(1, "x... x--- .x.. x-.."));
+        let mut session = Session::start(&library, &request(preview));
+        pause_in_bar_2(&session);
+        let count = session.voices().len();
+        for id in [2, 3] {
+            let text = format!(
+                "const hold = sound('hold', {{ id: {id} }})
+                export default pattern({{ bpm: 150 }}, [
+                    hold.play('.x-- x...'), hold.play('x--'), hold.play('...x'),
+                ])"
+            );
+            save(&library, "main.js", &text);
+            let reload = session.next_reload();
+            assert_eq!(reload.change, Change::Structural);
+            assert_stays_paused(&session, count);
+            // What comes next is its first step.
+            let moment = session.timeline.look(osc::now());
+            assert!(moment.pending);
+            assert_eq!(count_of(&moment), 0);
+            let (bar, _) = moment.heard.unwrap();
+            assert_eq!(Some(&*bar.pattern), reload.pattern.as_ref());
+            assert_eq!(bar.revision, 1);
+        }
+        session.resume(0);
+        assert!(!session.timeline.look(osc::now()).pending);
+        let mut lines = session.wait_for_bar((3, 1));
+        lines.extend(session.finish(Reason::Interrupted));
+        let bars = lines.iter().zip(1..);
+        for (line, number) in bars {
+            assert_eq!(
+                *line,
+                Line::Bar {
+                    cycle: number,
+                    bar: 1
+                }
+            );
+        }
+        let voices = session.voices();
+        let (old, new) = voices.split_at(count);
+        assert_continues(old, &before, &[]);
+        assert_continues(new, &evaluated(&library), &[]);
+        assert_eq!(new[0].controls["id"], 3.0);
+    }
+}
+
+#[test]
+fn an_undone_or_broken_save_leaves_the_pause_as_it_was() {
+    let good = paused_text(1, "x... x--- .x.. x-..");
+    let library = library(&good);
+    let pattern = evaluated(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    pause_in_bar_2(&session);
+    let count = session.voices().len();
+    session.lines.try_iter().for_each(drop);
+
+    save(&library, "main.js", &paused_text(1, "xxxx"));
+    assert_eq!(session.next_reload().change, Change::Structural);
+    assert_eq!(count_of(&session.timeline.look(osc::now())), 0);
+    save(&library, "main.js", &good);
+    assert_eq!(session.next_reload().change, Change::None);
+    assert_stays_paused(&session, count);
+    let moment = session.timeline.look(osc::now());
+    assert_eq!((count_of(&moment), moment.pending), (26, false));
+
+    save(&library, "main.js", "nothing()");
+    session.next_error();
+    assert_stays_paused(&session, count);
+    let moment = session.timeline.look(osc::now());
+    assert_eq!((count_of(&moment), moment.pending), (26, false));
+    assert!(moment.failure.is_some());
+    // It goes on with what played, and can pause again.
+    session.resume(26);
+    session.wait_for_step(2, 3.4);
+    session.transport().pause();
+    // Step 36 was sent already.
+    assert_eq!(session.wait_for_pause().0, 37);
+    save(&library, "main.js", &good);
+    assert_eq!(session.next_reload().change, Change::None);
+    assert_eq!(session.timeline.look(osc::now()).failure, None);
+    session.resume(37);
+    let lines = session.wait_for_bar((2, 2));
+    assert_only_bars(&lines);
+    session.finish(Reason::Interrupted);
+    assert_continues(&session.voices(), &pattern, &[26, 37]);
+}
+
+/// A save that waits for a bar line when a pause is asked for.
+#[test]
+fn a_pattern_that_was_waiting_when_paused_starts_on_resume() {
+    let library = library(&paused_text(1, "x... x--- .x.. x-.."));
+    let before = evaluated(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_step(0, 4.0);
+    save(&library, "main.js", &paused_text(2, "xx.. x--- .x.. x-.."));
+    assert_eq!(session.next_reload().change, Change::Structural);
+    session.wait_for_step(0, 9.4);
+    // Shown as it plays until the pause.
+    session.transport().pause();
+    let moment = session.timeline.look(osc::now());
+    assert_eq!((count_of(&moment), moment.phase), (9, Phase::Pausing));
+    let (step, bar) = session.wait_for_pause();
+    assert_eq!((step, bar.revision), (0, 1));
+    let count = session.voices().len();
+    assert_stays_paused(&session, count);
+    session.resume(0);
+    session.wait_for_bar((1, 2));
+    session.finish(Reason::Interrupted);
+    let voices = session.voices();
+    let (old, new) = voices.split_at(count);
+    // Up to the hit on step 9, as step 10 was the first one left out.
+    assert_continues(old, &before, &[]);
+    assert_eq!(count, before.events.iter().filter(|e| e.step < 10).count());
+    assert_continues(new, &evaluated(&library), &[]);
+}
+
+/// The bar line at which a new pattern takes over is sent late, when a pause was
+/// asked for already. The steps of the old pattern say nothing about the new one.
+#[test]
+fn a_pause_does_not_count_the_steps_of_the_pattern_before() {
+    // Bars of 2 seconds, and then shorter and longer ones.
+    let text = |steps: &str, bpm: u32| {
+        format!(
+            "export default pattern({{ bpm: {bpm} }}, [
+                sound('blip', {{ length: 0.02 }}).play('{steps}'),
+            ])"
+        )
+    };
+    for bpm in [140, 100, 140, 100] {
+        let library = library(&text("x...", 120));
+        let mut session = Session::start(&library, &request(Preview::Digitakt));
+        session.wait_for_bar((2, 1));
+        save(&library, "main.js", &text("x.x.", bpm));
+        assert_eq!(session.next_reload().change, Change::Structural);
+        // The bar line is sent after 15.2 steps, and heard after 16.
+        session.wait_for_step(1, 14.8);
+        // Too late for the player to look at it before.
+        session.transport().pause();
+        freeze(180);
+        let woke = Instant::now();
+        let (step, bar) = session.wait_for_pause();
+        let took = woke.elapsed();
+        println!(
+            "{bpm}: revision {}, step {step} after {took:?}",
+            bar.revision
+        );
+        assert!(took < Duration::from_millis(400), "{bpm}: {took:?}");
+        // Before the first step of the new one, or soon after it.
+        assert_eq!(bar.revision, 1);
+        assert!(step <= 3, "{bpm}: {step}");
+        let sent = session.voices().len();
+        // Eight of the old one, and those of the new one up to that step.
+        assert_eq!(sent, 8 + (0..step).step_by(2).count(), "{bpm}");
+        session.resume(step);
+        session.wait_for_bar((2, 1));
+        session.finish(Reason::Interrupted);
+        let voices = session.voices();
+        let pauses = if step == 0 { vec![] } else { vec![step] };
+        waits(&voices[8..], &evaluated(&library), &pauses);
+    }
+}
+
+/// Requests and saves in a hurry, in no particular order.
+#[test]
+fn no_save_is_lost_between_pauses() {
+    let library = library(&paused_text(0, "x..."));
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_bar((1, 1));
+    for id in 1..=20_u32 {
+        let steps = ["x...", "x.x.", "xx.."][id as usize / 2 % 3];
+        save(&library, "main.js", &paused_text(id, steps));
+        for turn in 0..4 {
+            session.transport().toggle();
+            sleep(u64::from(id * 37 + turn * 53) % 90);
+        }
+        let wanted = f64::from(id);
+        let changed = Instant::now();
+        // It reaches what plays or waits, whatever the pauses do.
+        let has_told = |reload: &Reload| {
+            let tracks = &reload.pattern.as_ref().unwrap().tracks;
+            tracks[0].sound().unwrap().params["id"] == wanted
+        };
+        while !has_told(&session.next_reload()) {
+            assert!(changed.elapsed() < Duration::from_secs(5));
+        }
+    }
+    assert_ne!(session.phase(), Phase::Pausing);
+    session.wait_for_bar((1, 2));
+    sleep(200);
+    let lines = session.finish(Reason::Interrupted);
+    assert_only_bars(&lines);
+    let voices = session.voices();
+    let mut ids = voices.iter().map(|voice| voice.controls["id"]);
+    let last = ids.rfind(|id| *id != 500.0);
+    assert_eq!(last, Some(20.0));
+    // And nothing was sent twice.
+    for pair in voices.windows(2) {
+        assert!(apart(pair[0].due, pair[1].due) > 0.0);
     }
 }
 

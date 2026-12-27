@@ -6,6 +6,9 @@
 //! and what it missed is not stored. This is no output format, unlike the lines
 //! of [`crate::play`].
 //!
+//! It also holds what is wanted of the player, see [`Transport`]. So whoever
+//! asks for a pause sees at once that it was asked for.
+//!
 //! All times are OSC times, see [`crate::osc`].
 
 use std::collections::VecDeque;
@@ -46,11 +49,26 @@ impl Bar {
     }
 }
 
+/// Whether the pattern goes on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Playing,
+    /// A pause was asked for, but the player goes on to the next step that it
+    /// can stop at.
+    Pausing,
+    /// The player has stopped, and nothing more comes until it is asked to go
+    /// on.
+    Paused,
+}
+
 /// What there is to show at one moment.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Moment {
     /// The bar that is heard, and its step from 0. `None` before the first one.
+    /// While paused, and until playing goes on, the step that comes next.
     pub heard: Option<(Bar, u32)>,
+    pub phase: Phase,
     /// Whether a saved pattern is still to take over.
     pub pending: bool,
     /// Why the last save is not what plays.
@@ -63,11 +81,53 @@ pub struct Moment {
 #[derive(Debug, Clone, Default)]
 pub struct Timeline(Arc<Mutex<State>>);
 
+/// Pauses and resumes the pattern of one playback. Clones share it.
+///
+/// This only says what is wanted, and the player looks at it often. So of
+/// several requests in a short time the last one counts, and none is left over.
+#[derive(Debug, Clone)]
+pub struct Transport(Timeline);
+
+impl Transport {
+    pub(crate) fn new(timeline: Timeline) -> Self {
+        Self(timeline)
+    }
+
+    /// Stops before a step that nothing was sent for yet, and ends all sound
+    /// there. The timeline says when that has happened.
+    pub fn pause(&self) {
+        self.0.state().is_pause_wanted = true;
+    }
+
+    /// Goes on with the step that it stopped before.
+    pub fn resume(&self) {
+        self.0.state().is_pause_wanted = false;
+    }
+
+    /// Pauses if the last request was not to pause, and resumes otherwise.
+    pub fn toggle(&self) {
+        let mut state = self.0.state();
+        state.is_pause_wanted = !state.is_pause_wanted;
+    }
+}
+
+/// The step that a paused pattern goes on with.
+#[derive(Debug)]
+struct Held {
+    bar: Bar,
+    step: u32,
+    /// When it is heard. `None` while paused.
+    until: Option<u64>,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// The bar that is heard and those that were sent since, which is never
     /// more than what fits into the time that things are sent ahead.
     bars: VecDeque<Bar>,
+    /// Shown instead of what the bars say.
+    held: Option<Held>,
+    is_pause_wanted: bool,
     /// A pattern waits for the next bar line that is sent.
     is_waiting: bool,
     failure: Option<Diagnostic>,
@@ -97,7 +157,44 @@ impl Timeline {
     /// goes on for as long as the player would make up for, and then stays
     /// where it was, as nobody knows yet where playing goes on.
     pub fn vouch(&self, now: u64) {
-        self.state().vouched = now;
+        let mut state = self.state();
+        state.vouched = now;
+        let until = state.held.as_ref().and_then(|held| held.until);
+        if until.is_some_and(|until| is_past(until, now)) {
+            state.held = None;
+        }
+    }
+
+    pub(crate) fn is_pause_wanted(&self) -> bool {
+        self.state().is_pause_wanted
+    }
+
+    /// Says that the player has paused, and with which step of which bar it goes
+    /// on. When that bar starts does not matter yet.
+    pub fn hold(&self, bar: Bar, step: u32) {
+        let mut state = self.state();
+        state.bars.clear();
+        state.held = Some(Held {
+            bar,
+            step,
+            until: None,
+        });
+    }
+
+    /// Says that the player goes on with a step, at the time that the bar gives
+    /// for it. If it is the first one, the bar is still to be added.
+    pub fn resume(&self, bar: Bar, step: u32, now: u64) {
+        let mut state = self.state();
+        state.vouched = now;
+        state.is_waiting = false;
+        if step > 0 {
+            state.bars.push_back(bar.clone());
+        }
+        state.held = Some(Held {
+            until: Some(bar.time_of(step)),
+            bar,
+            step,
+        });
     }
 
     /// Moves what the current pattern still has to play, after playing was held
@@ -105,6 +202,9 @@ impl Timeline {
     pub fn hold_up(&self, by: Duration, now: u64) {
         let mut state = self.state();
         state.vouched = now;
+        if let Some(until) = state.held.as_mut().and_then(|held| held.until.as_mut()) {
+            *until = after(*until, by);
+        }
         let Some(revision) = state.bars.back().map(|bar| bar.revision) else {
             return;
         };
@@ -127,27 +227,38 @@ impl Timeline {
     /// What there is to show at `now`.
     pub fn look(&self, now: u64) -> Moment {
         let state = self.state();
-        let is_held = between(state.vouched, now) > LOOKAHEAD;
-        let now = if is_held { state.vouched } else { now };
+        let is_late = between(state.vouched, now) > LOOKAHEAD;
+        let now = if is_late { state.vouched } else { now };
         let current = state.bars.iter().rposition(|bar| is_past(bar.at, now));
         let ahead = state.bars.get(current.map_or(0, |index| index + 1));
-        let heard = current.map(|index| {
+        let held = state.held.as_ref();
+        let held = held.filter(|held| held.until.is_none_or(|until| !is_past(until, now)));
+        let phase = match held {
+            Some(Held { until: None, .. }) => Phase::Paused,
+            _ if state.is_pause_wanted => Phase::Pausing,
+            _ => Phase::Playing,
+        };
+        let (heard, next) = if let Some(Held { bar, step, until }) = held {
+            (Some((bar.clone(), *step)), *until)
+        } else if let Some(index) = current {
             let bar = &state.bars[index];
             let step = (1..STEPS_PER_BAR).rfind(|step| is_past(bar.time_of(*step), now));
-            (bar.clone(), step.unwrap_or(0))
-        });
+            let step = step.unwrap_or(0);
+            let step_ahead = (step + 1 < STEPS_PER_BAR).then(|| bar.time_of(step + 1));
+            let next = step_ahead.or(ahead.map(|bar| bar.at));
+            (Some((bar.clone(), step)), next)
+        } else {
+            (None, ahead.map(|bar| bar.at))
+        };
         let shown = heard.as_ref().map(|(bar, _)| bar).or(ahead);
         let is_replaced = shown
             .zip(state.bars.back())
             .is_some_and(|(shown, last)| shown.revision != last.revision);
-        let step_ahead = heard
-            .as_ref()
-            .filter(|(_, step)| step + 1 < STEPS_PER_BAR)
-            .map(|(bar, step)| bar.time_of(step + 1));
         Moment {
+            phase,
             pending: state.is_waiting || is_replaced,
             failure: state.failure.clone(),
-            next: step_ahead.or(ahead.map(|bar| bar.at)).filter(|_| !is_held),
+            next: next.filter(|_| !is_late),
             heard,
         }
     }
@@ -256,5 +367,85 @@ mod tests {
             timeline.add(bar(start + 100, 1, index), at(start));
             assert!(timeline.stored() <= 2);
         }
+    }
+
+    #[test]
+    fn a_request_shows_at_once_and_a_pause_once_the_player_has_paused() {
+        let timeline = Timeline::default();
+        let transport = Transport::new(timeline.clone());
+        let phase = |milliseconds| timeline.look(at(milliseconds)).phase;
+        timeline.add(bar(0, 1, 0), at(0));
+        assert_eq!(phase(10), Phase::Playing);
+        transport.toggle();
+        assert_eq!(phase(10), Phase::Pausing);
+        transport.toggle();
+        assert_eq!(phase(10), Phase::Playing);
+        transport.pause();
+        transport.pause();
+        // The steps go on until then.
+        assert_eq!(heard(&timeline, 260), (1, 0, 2));
+        timeline.hold(bar(0, 1, 0), 3);
+        // Wherever the clock is, and even if nobody says that all is well.
+        for time in [375, 5000, 60_000] {
+            let moment = timeline.look(at(time));
+            assert_eq!(moment.phase, Phase::Paused);
+            assert_eq!(moment.heard, Some((bar(0, 1, 0), 3)));
+            assert_eq!(moment.next, None);
+        }
+        // Only the player knows when it goes on.
+        transport.resume();
+        assert_eq!(phase(5000), Phase::Paused);
+    }
+
+    #[test]
+    fn after_a_pause_the_step_stays_until_it_is_heard() {
+        let timeline = Timeline::default();
+        timeline.add(bar(0, 1, 0), at(0));
+        timeline.hold(bar(0, 1, 0), 3);
+        // Step 3 is heard at 9000.
+        let moved = bar(9000 - 375, 1, 0);
+        timeline.resume(moved.clone(), 3, at(8900));
+        for time in [8900, 8999] {
+            assert_eq!(heard(&timeline, time), (1, 0, 3));
+            let moment = timeline.look(at(time));
+            assert_eq!(moment.phase, Phase::Playing);
+            assert_eq!(moment.next, Some(moved.time_of(3)));
+        }
+        assert_eq!(heard(&timeline, 9000), (1, 0, 3));
+        assert_eq!(heard(&timeline, 9126), (1, 0, 4));
+
+        // At a bar line, the bar is only sent then.
+        timeline.hold(bar(0, 2, 0), 0);
+        timeline.resume(bar(20_000, 2, 0), 0, at(19_900));
+        assert_eq!(heard(&timeline, 19_950), (2, 0, 0));
+        timeline.add(bar(20_000, 2, 0), at(19_950));
+        assert_eq!(timeline.stored(), 1);
+        assert_eq!(heard(&timeline, 19_999), (2, 0, 0));
+        assert_eq!(heard(&timeline, 20_126), (2, 0, 1));
+    }
+
+    #[test]
+    fn being_held_up_after_a_pause_moves_its_step_too() {
+        let timeline = Timeline::default();
+        timeline.hold(bar(0, 1, 0), 3);
+        timeline.resume(bar(9000 - 375, 1, 0), 3, at(8900));
+        timeline.hold_up(Duration::from_millis(5000), at(13_900));
+        assert_eq!(heard(&timeline, 13_950), (1, 0, 3));
+        assert_eq!(heard(&timeline, 14_001), (1, 0, 3));
+        assert_eq!(heard(&timeline, 14_126), (1, 0, 4));
+    }
+
+    #[test]
+    fn a_pattern_waits_until_the_pause_is_over() {
+        let timeline = Timeline::default();
+        timeline.add(bar(0, 1, 0), at(0));
+        timeline.hold(bar(0, 1, 0), 3);
+        timeline.wait(true);
+        timeline.hold(bar(500, 1, 1), 0);
+        let moment = timeline.look(at(500));
+        assert_eq!((moment.phase, moment.pending), (Phase::Paused, true));
+        timeline.resume(bar(1000, 1, 1), 0, at(900));
+        assert!(!timeline.look(at(900)).pending);
+        assert_eq!(heard(&timeline, 900), (1, 1, 0));
     }
 }

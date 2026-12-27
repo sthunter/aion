@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use aion_engine::osc::between;
 use aion_engine::play::{Change, Line, Start};
-use aion_engine::timeline::{Moment, Timeline};
+use aion_engine::timeline::{Moment, Phase, Timeline};
 
 use super::{At, Size, Style, Text, View, frame, startup};
 
@@ -52,6 +52,9 @@ pub struct Monitor {
     clipping: Clipping,
     /// Where the playhead was last.
     at: Option<At>,
+    /// The same, but only if that step was heard. While paused, the playhead is
+    /// at what comes next.
+    heard: Option<At>,
     /// Whether something happened since the last frame.
     is_fresh: bool,
     is_over: bool,
@@ -89,6 +92,7 @@ impl Monitor {
             revision: 0,
             clipping: Clipping::default(),
             at: None,
+            heard: None,
             is_fresh: false,
             is_over: false,
             drawn: None,
@@ -208,14 +212,19 @@ impl Monitor {
 
     /// Notes where the pattern is, and whether a new one was just heard.
     fn follow(&mut self, moment: &Moment, now: u64) {
-        let Some((bar, _)) = &moment.heard else {
+        let Some((bar, step)) = &moment.heard else {
             return;
         };
+        self.at = position(moment);
+        // While paused, and until playing goes on, this is what comes next.
+        if moment.phase == Phase::Paused || !between(now, bar.time_of(*step)).is_zero() {
+            return;
+        }
+        self.heard = self.at;
         if bar.revision != self.revision {
             self.revision = bar.revision;
             self.reloaded = Some(now);
         }
-        self.at = position(moment);
     }
 
     fn lines(&self, moment: &Moment, now: u64, size: Size) -> Vec<String> {
@@ -230,7 +239,7 @@ impl Monitor {
             file: &start.file,
             pattern,
             at: self.at,
-            paused: false,
+            paused: moment.phase == Phase::Paused,
             muted: start.silent,
             // T-56 reads them.
             keys: false,
@@ -247,7 +256,7 @@ impl Monitor {
         if let Some(start) = &self.start {
             text += &format!(" {}", start.file);
         }
-        if let Some(At { cycle, bar, .. }) = self.at {
+        if let Some(At { cycle, bar, .. }) = self.heard {
             text += &format!(" in loop {cycle}, bar {bar}");
         }
         let Clipping { bars, loudest, .. } = self.clipping;

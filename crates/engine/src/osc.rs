@@ -77,6 +77,10 @@ pub fn after(time: u64, duration: Duration) -> u64 {
         .wrapping_add(fraction)
 }
 
+pub fn earlier(time: u64, by: Duration) -> u64 {
+    time.wrapping_sub(after(0, by))
+}
+
 /// How long it is from one OSC time to a later one. 0 if it is not later.
 pub fn between(from: u64, to: u64) -> Duration {
     let ticks = to.wrapping_sub(from);

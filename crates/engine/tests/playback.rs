@@ -6,7 +6,8 @@ mod common;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 use aion_engine::js;
 use aion_engine::live::Preview;
@@ -14,7 +15,9 @@ use aion_engine::osc;
 use aion_engine::play::{BATCH_LIMIT, Line, Reason, Request, prepare};
 use aion_engine::report::Error;
 use aion_engine::supercollider::SearchEnv;
+use aion_engine::timeline::Phase;
 use common::*;
+use tempfile::TempDir;
 
 #[test]
 fn hits_keep_the_beat_over_many_bars() {
@@ -571,4 +574,507 @@ fn starter_pattern_plays_without_clipping() {
             assert!(!matches!(line, Line::Clip { .. }), "{preview:?}: {line:?}");
         }
     }
+}
+
+/// A tie of eight steps, rests, and hits up to the end of each bar. All but the
+/// hits of the second track last until something ends them.
+const TIED: &str = "export default pattern({ bpm: 180, bars: 2, swing: 60, seed: 3 }, [
+    sound('hold', { id: 1 }).play('x--- ---- .... ....'),
+    sound('blip', { length: 0.02 }, { vary: true }).play('.... .... .... ..xx'),
+    sound('hold', { id: 2 }).play('.... .... .... ..x. .... .... .... ....'),
+])";
+
+#[test]
+fn a_pattern_pauses_before_a_step_and_goes_on_with_it() {
+    // Steps take 83 ms, so what is sent 100 ms ahead is 1.2 steps ahead. For
+    // each bar, how many steps of it are over when a pause is asked for, and the
+    // first one that nothing was sent for.
+    let cases = [
+        // During the tie, before a step that is on the beat and one that is not.
+        (3.3, 4),
+        (4.3, 5),
+        // On a rest.
+        (9.4, 10),
+        // Between two hits, the first of which was sent.
+        (13.3, 15),
+        // The last hit was sent, but not the bar line: that of a cycle, and then
+        // one within it.
+        (14.35, 16),
+        (3.3, 4),
+        (14.35, 16),
+        (9.4, 10),
+    ];
+    for preview in [Preview::Digitakt, Preview::Stereo] {
+        let library = library(TIED);
+        let pattern = evaluated(&library);
+        let mut session = Session::start(&library, &request(preview));
+        let mut lines = Vec::new();
+        let mut held = Vec::new();
+        let mut stops = Vec::new();
+        for (bar, (over, step)) in (1..).zip(cases) {
+            session.wait_for_step(bar, over);
+            session.transport().pause();
+            // At once.
+            assert_eq!(session.phase(), Phase::Pausing);
+            let (next, heard) = session.wait_for_pause();
+            assert_eq!(next, bar * 16 + step, "{preview:?}");
+            let stop = heard.time_of((step % 16) as u32);
+            assert!((0.0..0.05).contains(&apart(stop, osc::now())));
+            held.push(next);
+
+            // All that was sent has started, and then ended.
+            sleep(100);
+            let voices = session.voices();
+            for voice in &voices {
+                assert!(apart(voice.due, stop) > 0.0, "{voice:?}");
+                assert_eq!(session.heard.about("/n_go", voice.id).len(), 1);
+                assert_eq!(session.heard.about("/n_end", voice.id).len(), 1);
+            }
+            // The voice of the tie, by the pause. Nothing cuts it off otherwise.
+            if step < 8 {
+                let tied = voices.last().unwrap();
+                assert_eq!(tied.controls["id"], 1.0);
+                let [release] = session.release_of(tied)[..] else {
+                    panic!("it was not released once");
+                };
+                assert!(apart(stop, release).abs() < 1e-6);
+            }
+            stops.push((voices.len(), stop));
+            lines.extend(session.lines.try_iter());
+            // Nothing happens, for longer than a bar at times.
+            sleep(if step == 5 { 1500 } else { 200 });
+            assert_eq!(session.voices().len(), voices.len());
+            assert_eq!(session.lines.try_iter().count(), 0);
+            let moment = session.timeline.look(osc::now());
+            assert_eq!((moment.phase, moment.next), (Phase::Paused, None));
+            assert_eq!(moment.heard.unwrap().0, heard);
+            session.resume(next);
+        }
+        lines.extend(session.wait_for_bar((6, 1)));
+        lines.extend(session.finish(Reason::Interrupted));
+
+        // Each bar once, and nothing else.
+        let expected = (0..lines.len() as u64).map(|bar| Line::Bar {
+            cycle: bar / 2 + 1,
+            bar: (bar % 2) as u32 + 1,
+        });
+        assert_eq!(lines, expected.collect::<Vec<_>>());
+        let voices = session.voices();
+        let waits = assert_continues(&voices, &pattern, &held);
+        assert_eq!(waits.len(), held.len());
+        for (wait, (_, step)) in waits.into_iter().zip(cases) {
+            let longest = if step == 5 { 1.9 } else { 0.6 };
+            assert!((0.4..longest).contains(&wait), "{wait}");
+        }
+        // No voice went on over a pause.
+        for (count, stop) in stops {
+            for voice in &voices[..count] {
+                let ended = session.heard.about("/n_end", voice.id)[0].at;
+                assert!(apart(stop, ended) < 0.1, "{voice:?}");
+            }
+        }
+    }
+}
+
+/// The mix of the voices is silent while it is paused, also if engines hold for
+/// long or ignore their gate.
+#[test]
+fn a_pause_is_silent() {
+    let library = library(
+        "export default pattern({ bpm: 240 }, [
+            sound('hold').play('x...'),
+            sound('hold', {}, { duration: 3 }).play('x.......'),
+            sound('deaf').play('x--- ----'),
+        ])",
+    );
+    for preview in [Preview::Digitakt, Preview::Stereo] {
+        let mut session = Session::start(&library, &request(preview));
+        let mut lines = session.wait_for_bar((2, 1));
+        session.transport().pause();
+        let (step, _) = session.wait_for_pause();
+        // What has to be freed is freed after 50 ms.
+        sleep(100);
+        assert_eq!(loudest(&session.record(&library)), 0.0);
+        assert_eq!(session.phase(), Phase::Paused);
+        session.resume(step);
+        sleep(300);
+        assert!(loudest(&session.record(&library)) > 0.05);
+        lines.extend(session.finish(Reason::Interrupted));
+        let warnings = warnings(&lines);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("\"deaf\" does not end"),
+            "{warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pause_that_is_called_off_in_time_changes_nothing() {
+    // Steps of 250 ms.
+    let library = library(
+        "export default pattern({ bpm: 60, swing: 60 }, [sound('hold').play('x--- .x..')])",
+    );
+    let pattern = evaluated(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    // During a tie and on a rest.
+    for over in [1.3, 2.3, 4.3, 7.3] {
+        session.wait_for_step(0, over);
+        session.transport().pause();
+        assert_eq!(session.phase(), Phase::Pausing);
+        sleep(25);
+        session.transport().resume();
+        assert_eq!(session.phase(), Phase::Playing);
+    }
+    session.wait_for_bar((2, 1));
+    let lines = session.finish(Reason::Interrupted);
+    assert_eq!(lines, []);
+    let voices = session.voices();
+    assert_continues(&voices, &pattern, &[]);
+    // No tie was cut short.
+    let [release, ..] = session.release_of(&voices[0])[..] else {
+        panic!("it was not released");
+    };
+    assert!((apart(voices[0].due, release) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn of_many_requests_the_last_one_counts_and_no_hit_is_lost() {
+    // Steps of 31 ms.
+    let library = library(
+        "const blip = sound('blip', { length: 0.02 }, { vary: true })
+        export default pattern({ bpm: 480, bars: 2, swing: 60 }, [
+            blip.play('x.xx xxxx .xxx xx.x'),
+            sound('hold').play('x--- x-.. x... ..x. x--'),
+        ])",
+    );
+    let pattern = evaluated(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_bar((1, 1));
+    // From much shorter than a look at the requests to longer than a pause takes.
+    for round in 0..120_u64 {
+        session.transport().toggle();
+        std::thread::sleep(Duration::from_micros(round * round * 7919 % 170_000));
+    }
+    assert_ne!(session.phase(), Phase::Paused);
+    // Twice in a moment is nothing.
+    for _ in 0..1000 {
+        session.transport().toggle();
+    }
+    assert_eq!(session.phase(), Phase::Playing);
+    let (bar, _) = session.timeline.look(osc::now()).heard.unwrap();
+    session.wait_for_bar((bar.cycle + 2, 1));
+    session.transport().toggle();
+    session.wait_for_pause();
+    let lines = session.finish(Reason::Interrupted);
+    assert_eq!(lines, []);
+
+    let voices = session.voices();
+    let mut waits = 0;
+    let mut late = 0.0;
+    for (index, voice) in voices.iter().enumerate() {
+        let cycle = index / pattern.events.len();
+        let event = &pattern.events[index % pattern.events.len()];
+        assert_eq!(voice.engine, *event.engine, "hit {index}");
+        let seed = event.synth_seed(cycle as u64 + 1);
+        assert_eq!(voice.controls["seed"] as u32, seed, "hit {index}");
+        let time = cycle as f64 * pattern.structure.cycle_seconds() + event.time;
+        let now_late = apart(voices[0].due, voice.due) - time;
+        // Never early, and hits of one step stay together.
+        assert!(
+            now_late > late - 1e-6,
+            "hit {index}: {now_late} after {late}"
+        );
+        if now_late > late + 1e-6 {
+            waits += 1;
+            assert!(voices[index - 1].due != voice.due);
+        }
+        late = now_late;
+    }
+    println!("{waits} pauses, {late} seconds");
+    assert!(waits > 10, "{waits}");
+}
+
+#[test]
+fn a_pause_before_the_first_bar_holds_that_bar() {
+    let library = library(TIED);
+    let pattern = evaluated(&library);
+    let request = request(Preview::Digitakt);
+    let mut session = Session::start_with(&library, &request, |transport| transport.pause());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.phase() != Phase::Paused {
+        assert!(Instant::now() < deadline);
+        sleep(1);
+    }
+    assert_eq!(session.wait_for_pause().0, 0);
+    sleep(300);
+    assert_eq!(session.voices().len(), 0);
+    assert_eq!(session.lines.try_iter().count(), 0);
+    session.resume(0);
+    // Again, before anything is heard: it does not go back.
+    session.transport().pause();
+    let (step, _) = session.wait_for_pause();
+    assert!(step <= 1, "{step}");
+    session.resume(step);
+    // The same in the middle of a bar.
+    session.wait_for_step(0, 9.4);
+    session.transport().pause();
+    let (step, _) = session.wait_for_pause();
+    assert_eq!(step, 10);
+    for _ in 0..5 {
+        session.resume(step);
+        session.transport().pause();
+        assert_eq!(session.wait_for_pause().0, step);
+    }
+    session.resume(step);
+    let lines = session.wait_for_bar((2, 1));
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    session.finish(Reason::Interrupted);
+    // There is no hit between the first two.
+    assert_continues(&session.voices(), &pattern, &[10]);
+}
+
+/// A stall moves all that is still to come, and the pause does not wait for
+/// what was missed.
+#[test]
+fn a_pause_does_not_wait_for_what_a_stall_missed() {
+    // Steps of 125 ms, and a hit every second one.
+    let library = library(
+        "export default pattern({ bpm: 120 }, [sound('blip', { length: 0.02 }).play('x.')])",
+    );
+    let pattern = evaluated(&library);
+    // Whether it is asked for just before the stall or just after it.
+    for is_before in [true, false, true, false] {
+        let mut session = Session::start(&library, &request(Preview::Digitakt));
+        // Step 6 was sent, and step 8 is sent after 7.2 steps.
+        session.wait_for_step(0, 6.4);
+        if is_before {
+            session.transport().pause();
+        }
+        freeze(2500);
+        let woke = Instant::now();
+        session.transport().pause();
+        let (step, _) = session.wait_for_pause();
+        let took = woke.elapsed();
+        println!("{is_before}: step {step} after {took:?}");
+        // The next hit is moved to 100 ms from now. It may have been sent before
+        // anyone could ask.
+        assert!(took < Duration::from_millis(400), "{is_before}: {took:?}");
+        assert!((7..=9).contains(&step), "{is_before}: {step}");
+        let hits = (0..step).step_by(2).count();
+        assert_eq!(session.voices().len(), hits, "{is_before}");
+        // No hit was skipped and none is played twice.
+        session.resume(step);
+        session.wait_for_bar((2, 1));
+        session.finish(Reason::Interrupted);
+        let voices = session.voices();
+        assert!(voices.len() > 8);
+        for (index, voice) in voices.iter().enumerate() {
+            let engine = &pattern.events[index % pattern.events.len()].engine;
+            assert_eq!(voice.engine, **engine);
+            // After the pause, the grid is as it was.
+            if index > hits {
+                let step = apart(voices[index - 1].due, voice.due);
+                assert!((step - 0.25).abs() < 1e-6, "hit {index}: {step}");
+            }
+        }
+    }
+}
+
+/// Once the voices were told to end at a step, that is where it pauses.
+#[test]
+fn a_stall_does_not_move_a_pause_that_was_sent() {
+    // Steps of 125 ms.
+    let library = library("export default pattern({ bpm: 120 }, [sound('hold').play('x.')])");
+    let pattern = evaluated(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    // The hit on step 6 sounds, and nothing ends it yet.
+    session.wait_for_step(0, 6.3);
+    session.transport().pause();
+    let release = loop {
+        let voices = session.voices();
+        if let [release] = session.release_of(voices.last().unwrap())[..] {
+            break release;
+        }
+        sleep(1);
+    };
+    assert_eq!(session.voices().len(), 4);
+    freeze(1500);
+    let (step, bar) = session.wait_for_pause();
+    assert_eq!(step, 7);
+    assert!(apart(bar.time_of(7), release).abs() < 1e-6);
+    sleep(300);
+    assert_eq!(session.voices().len(), 4);
+    session.resume(7);
+    let lines = session.wait_for_bar((2, 1));
+    // It was not held up either, as there was nothing left to play.
+    assert_eq!(warnings(&lines), Vec::<String>::new());
+    session.finish(Reason::Interrupted);
+    assert_continues(&session.voices(), &pattern, &[7]);
+}
+
+#[test]
+fn stopping_wins_over_any_pause() {
+    // Steps of a second.
+    let library = library("export default pattern({ bpm: 15 }, [sound('hold').play('x-')])");
+    for case in 0..5 {
+        let mut session = Session::start(&library, &request(Preview::Digitakt));
+        session.wait_for_bar((1, 1));
+        sleep(200);
+        session.transport().pause();
+        match case {
+            // The voices still sound.
+            0 => assert_eq!(session.phase(), Phase::Pausing),
+            // They were told to end.
+            1 => {
+                while session.release_of(&session.voices()[0]).is_empty() {
+                    sleep(1);
+                }
+                assert_eq!(session.phase(), Phase::Pausing);
+            }
+            _ => {
+                assert_eq!(session.wait_for_pause().0, 1);
+                match case {
+                    2 => {}
+                    // The next step is to come.
+                    3 => session.resume(1),
+                    // Both at once.
+                    _ => session
+                        .stop
+                        .store(true, std::sync::atomic::Ordering::Relaxed),
+                }
+                session.transport().toggle();
+            }
+        }
+        let stopped = Instant::now();
+        let lines = session.finish(Reason::Interrupted);
+        assert!(stopped.elapsed() < Duration::from_millis(1500), "{case}");
+        assert_eq!(lines, []);
+        assert_eq!(session.voices().len(), 1, "{case}");
+    }
+}
+
+/// Ends the `scsynth` of a session as a crash would.
+fn crash(library: &TempDir) {
+    let pid = fs::read_to_string(library.path().join("pid")).unwrap();
+    let mut kill = Command::new("/bin/kill");
+    assert!(kill.args(["-9", pid.trim()]).status().unwrap().success());
+}
+
+#[test]
+fn a_pause_outlasts_a_crash_of_scsynth() {
+    // Steps of half a second.
+    let library = library(
+        "export default pattern({ bpm: 30 }, [
+            sound('hold', { id: 1 }).play('x---'), sound('blip').play('.x'),
+        ])",
+    );
+    let pattern = evaluated(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    let crashed = |session: &mut Session| {
+        crash(&library);
+        session.relay_again(&library);
+        let lines = [session.next(), session.next()];
+        let warnings = warnings(&lines);
+        assert!(warnings[0].contains("without sound until then"));
+        assert!(warnings[1].contains("runs again"));
+    };
+    // While paused.
+    session.wait_for_step(0, 2.3);
+    session.transport().pause();
+    assert_eq!(session.wait_for_pause().0, 3);
+    assert!(matches!(session.next(), Line::Bar { cycle: 1, bar: 1 }));
+    crashed(&mut session);
+    sleep(300);
+    assert_eq!(session.phase(), Phase::Paused);
+    let count = session.voices().len();
+    assert_eq!(count, 2);
+    session.resume(3);
+    // Before the step at which it pauses.
+    session.wait_for_step(0, 5.6);
+    session.transport().pause();
+    crashed(&mut session);
+    let (step, _) = session.wait_for_pause();
+    assert_eq!(step, 6);
+    session.resume(step);
+    session.wait_for_step(0, 9.3);
+    let lines = session.finish(Reason::Interrupted);
+    assert_eq!(lines, []);
+    let voices = session.voices();
+    assert_continues(&voices, &pattern, &[3, 6]);
+    // The new server played them.
+    for voice in &voices[count..voices.len() - 1] {
+        assert_eq!(session.heard.about("/n_go", voice.id).len(), 1, "{voice:?}");
+    }
+}
+
+#[test]
+fn a_paused_pattern_ends_if_scsynth_does_not_come_back() {
+    let library = library("export default pattern({ bpm: 240 }, [sound('hold').play('x')])");
+    for is_pausing in [false, true] {
+        let mut session = Session::start(&library, &request(Preview::Stereo));
+        session.wait_for_bar((1, 1));
+        let path = library.path().join("stand-ins/scsynth");
+        let working = fs::read_to_string(&path).unwrap();
+        fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+        session.transport().pause();
+        if !is_pausing {
+            session.wait_for_pause();
+        }
+        crash(&library);
+        let lines = session.finish(Reason::Failed);
+        assert!(
+            matches!(lines.last(), Some(Line::Error { .. })),
+            "{lines:?}"
+        );
+        fs::write(&path, working).unwrap();
+    }
+}
+
+/// The processor time that this program has used.
+fn used() -> Duration {
+    let pid = std::process::id().to_string();
+    let output = Command::new("/bin/ps")
+        .args(["-o", "cputime=", "-p", &pid])
+        .output()
+        .unwrap();
+    // As in `0:01.23`.
+    let text = String::from_utf8(output.stdout).unwrap();
+    let parts = text.trim().split(':');
+    let seconds = parts.fold(0.0, |sum, part| sum * 60.0 + part.parse::<f64>().unwrap());
+    Duration::from_secs_f64(seconds)
+}
+
+#[test]
+fn a_pause_takes_next_to_no_processor_time() {
+    // Steps of 3 seconds, so there is time to look at each part.
+    let library = library("export default pattern({ bpm: 5 }, [sound('hold').play('x-')])");
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_bar((1, 1));
+    sleep(100);
+    session.transport().pause();
+    let before = used();
+    sleep(2000);
+    let pausing = used() - before;
+    assert_eq!(session.phase(), Phase::Pausing);
+    session.wait_for_pause();
+    let before = used();
+    sleep(2000);
+    let paused = used() - before;
+    println!("pausing: {pausing:?}, paused: {paused:?}");
+    // A loop that never waits would take all of it.
+    assert!(pausing.max(paused) < Duration::from_millis(500));
+    session.finish(Reason::Interrupted);
+}
+
+#[test]
+fn sounds_have_no_transport() {
+    let library = library("export const one = sound('blip')");
+    let request = Request {
+        sound: Some("one"),
+        ..request(Preview::Digitakt)
+    };
+    let mut session = Session::start(&library, &request);
+    assert!(session.transport.is_none());
+    session.finish(Reason::Finished);
 }

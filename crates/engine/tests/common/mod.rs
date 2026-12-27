@@ -12,17 +12,20 @@ use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use aion_engine::js;
 use aion_engine::live::{Preview, SILENT_VAR, bus};
 use aion_engine::osc::{self, Arg, Message, message};
+use aion_engine::pattern::{Pattern, STEPS_PER_BAR};
 use aion_engine::play::{Line, Reason, Request, prepare};
 use aion_engine::supercollider::{SearchEnv, resolve};
-use aion_engine::timeline::Timeline;
+use aion_engine::timeline::{Bar, Phase, Timeline, Transport};
 use aion_engine::wav::read_float;
 use tempfile::TempDir;
 
@@ -117,6 +120,40 @@ exec "$real" -u "$given" "$@""#,
     );
 }
 
+pub fn evaluated(library: &TempDir) -> Pattern {
+    let evaluation = js::evaluate(library.path(), Path::new("main.js")).unwrap();
+    evaluation.pattern.unwrap()
+}
+
+pub fn sleep(milliseconds: u64) {
+    std::thread::sleep(Duration::from_millis(milliseconds));
+}
+
+/// Stops this whole program for a while, as if the computer slept, but
+/// `scsynth` goes on. Everything that waited goes on at the same moment.
+pub fn freeze(milliseconds: u64) {
+    // From the C library, which the standard library already links.
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    const SIGSTOP: i32 = 17;
+    let pid = std::process::id();
+    let seconds = Duration::from_millis(milliseconds).as_secs_f64();
+    let mut waker = Command::new("/bin/sh")
+        .args(["-c", &format!("sleep {seconds}; kill -CONT {pid}")])
+        .spawn()
+        .unwrap();
+    let before = Instant::now();
+    // SAFETY: it has no conditions.
+    assert_eq!(unsafe { kill(pid as i32, SIGSTOP) }, 0);
+    // The signal can take a moment.
+    while before.elapsed() < Duration::from_millis(milliseconds / 2) {
+        std::hint::spin_loop();
+    }
+    // Nothing is waited for here, as this moment can matter to the test.
+    std::thread::spawn(move || waker.wait());
+}
+
 /// A message and when it was relayed, in OSC time.
 #[derive(Debug, Clone)]
 pub struct Relayed {
@@ -183,6 +220,8 @@ pub struct Voice {
 pub struct Session {
     pub lines: Receiver<Line>,
     pub timeline: Timeline,
+    /// `None` if it plays sounds.
+    pub transport: Option<Transport>,
     pub stop: Arc<AtomicBool>,
     pub player: Option<JoinHandle<Reason>>,
     pub relay: Option<JoinHandle<()>>,
@@ -218,8 +257,59 @@ fn free_port() -> u16 {
     }
 }
 
+/// Waits for Aion to start `scsynth` and puts a relay between them. Returns the
+/// port of `scsynth`.
+fn relay_next(
+    library: &TempDir,
+    stop: &Arc<AtomicBool>,
+    sent: &Log,
+    heard: &Log,
+) -> (u16, JoinHandle<()>) {
+    let give = |port: &str| {
+        let new = library.path().join("given.new");
+        fs::write(&new, port).unwrap();
+        fs::rename(new, library.path().join("given")).unwrap();
+    };
+    let asked = library.path().join("asked");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let front = loop {
+        assert!(Instant::now() < deadline, "scsynth was not started");
+        std::thread::sleep(Duration::from_millis(5));
+        let Ok(port) = fs::read_to_string(&asked) else {
+            continue;
+        };
+        fs::remove_file(&asked).unwrap();
+        let port: u16 = port.trim().parse().unwrap();
+        match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(front) => break front,
+            // Another test took it since Aion found it free. Aion asks for
+            // another one then.
+            Err(_) => give("taken"),
+        }
+    };
+    let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = free_port();
+    back.connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    give(&port.to_string());
+
+    let relay = std::thread::spawn({
+        let (stop, sent, heard) = (stop.clone(), sent.clone(), heard.clone());
+        move || relay(&front, &back, &stop, &sent, &heard)
+    });
+    (port, relay)
+}
+
 impl Session {
     pub fn start(library: &TempDir, request: &Request) -> Self {
+        Self::start_with(library, request, |_| {})
+    }
+
+    /// Lets `before` do something with the transport before anything plays.
+    pub fn start_with(
+        library: &TempDir,
+        request: &Request,
+        before: impl FnOnce(&Transport),
+    ) -> Self {
         static MUTE: Once = Once::new();
         // SAFETY: nothing in this program reads the environment other than
         // through the standard library, which locks it.
@@ -229,46 +319,21 @@ impl Session {
             prepare(library.path(), &SearchEnv::from_process(), request).unwrap();
         assert_eq!(warnings, []);
         let timeline = playback.timeline();
+        let transport = playback.transport();
+        if let Some(transport) = &transport {
+            before(transport);
+        }
         let (sender, lines) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let player = std::thread::spawn(move || playback.run(stopping, &sender));
 
-        let give = |port: &str| {
-            let new = library.path().join("given.new");
-            fs::write(&new, port).unwrap();
-            fs::rename(new, library.path().join("given")).unwrap();
-        };
-        let asked = library.path().join("asked");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let front = loop {
-            assert!(Instant::now() < deadline, "scsynth was not started");
-            std::thread::sleep(Duration::from_millis(5));
-            let Ok(port) = fs::read_to_string(&asked) else {
-                continue;
-            };
-            fs::remove_file(&asked).unwrap();
-            let port: u16 = port.trim().parse().unwrap();
-            match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-                Ok(front) => break front,
-                // Another test took it since Aion found it free. Aion asks for
-                // another one then.
-                Err(_) => give("taken"),
-            }
-        };
-        let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = free_port();
-        back.connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        give(&port.to_string());
-
         let (sent, heard) = (Log::default(), Log::default());
-        let relay = std::thread::spawn({
-            let (stop, sent, heard) = (stop.clone(), sent.clone(), heard.clone());
-            move || relay(&front, &back, &stop, &sent, &heard)
-        });
+        let (port, relay) = relay_next(library, &stop, &sent, &heard);
         let session = Self {
             lines,
             timeline,
+            transport,
             stop,
             player: Some(player),
             relay: Some(relay),
@@ -283,6 +348,78 @@ impl Session {
         assert!(start.silent);
         assert_eq!(start.preview, request.preview);
         session
+    }
+
+    /// Relays to the `scsynth` that Aion starts after the last one is gone.
+    pub fn relay_again(&mut self, library: &TempDir) {
+        let (port, relay) = relay_next(library, &self.stop, &self.sent, &self.heard);
+        self.port = port;
+        self.relay = Some(relay);
+    }
+
+    pub fn transport(&self) -> &Transport {
+        self.transport.as_ref().unwrap()
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.timeline.look(osc::now()).phase
+    }
+
+    /// Waits until it is paused. Returns the step that comes next, counted over
+    /// all cycles, and its bar.
+    #[track_caller]
+    pub fn wait_for_pause(&self) -> (u64, Bar) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "it did not pause");
+            let moment = self.timeline.look(osc::now());
+            if moment.phase == Phase::Paused {
+                let (bar, step) = moment.heard.unwrap();
+                return (count(&bar, step), bar);
+            }
+            assert_eq!(moment.phase, Phase::Pausing);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until a bar, counted from 0 over all cycles, is heard, and then until
+    /// so many steps of it are over.
+    #[track_caller]
+    pub fn wait_for_step(&self, bar: u64, steps: f64) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "bar {bar} is not heard");
+            let moment = self.timeline.look(osc::now());
+            if let Some((heard, step)) = moment.heard
+                && count(&heard, step) / 16 == bar
+            {
+                let step_seconds = 15.0 / heard.pattern.bpm;
+                let since = apart(heard.at, osc::now());
+                let wait = steps * step_seconds - since;
+                assert!(wait > 0.0, "step {steps} of bar {bar} is over");
+                return std::thread::sleep(Duration::from_secs_f64(wait));
+            }
+            sleep(1);
+        }
+    }
+
+    /// Goes on, and checks that this happens with the step that it says, a moment
+    /// from now.
+    #[track_caller]
+    pub fn resume(&self, step: u64) {
+        let asked = osc::now();
+        self.transport().resume();
+        while self.phase() == Phase::Paused {
+            assert!(apart(asked, osc::now()) < 0.05);
+            sleep(1);
+        }
+        let moment = self.timeline.look(osc::now());
+        assert_eq!(moment.phase, Phase::Playing);
+        // Nothing before that step is shown again.
+        let (bar, shown) = moment.heard.unwrap();
+        assert_eq!(count(&bar, shown), step);
+        let after = apart(asked, bar.time_of(shown));
+        assert!((0.09..0.16).contains(&after), "{after}");
     }
 
     #[track_caller]
@@ -406,6 +543,59 @@ impl Session {
             })
             .collect()
     }
+}
+
+/// A step of a bar, counted over all cycles.
+pub fn count(bar: &Bar, step: u32) -> u64 {
+    let bars = (bar.cycle - 1) * u64::from(bar.pattern.bars) + u64::from(bar.bar) - 1;
+    bars * u64::from(STEPS_PER_BAR) + u64::from(step)
+}
+
+/// Checks what [`waits`] does, and that `scsynth` had each voice in time.
+#[track_caller]
+pub fn assert_continues(voices: &[Voice], pattern: &Pattern, pauses: &[u64]) -> Vec<f64> {
+    for (index, voice) in voices.iter().enumerate() {
+        assert!(apart(voice.at, voice.due) > 0.04, "hit {index}: {voice:?}");
+    }
+    waits(voices, pattern, pauses)
+}
+
+/// Checks that voices are all the hits of a pattern from its start, in order and
+/// at their times, but that before each of these steps, counted over all cycles, it
+/// stood still for a while. Returns how long, in seconds.
+#[track_caller]
+pub fn waits(voices: &[Voice], pattern: &Pattern, pauses: &[u64]) -> Vec<f64> {
+    let structure = &pattern.structure;
+    let steps = u64::from(structure.steps());
+    let mut waits = Vec::new();
+    let mut waited = 0.0;
+    for (index, voice) in voices.iter().enumerate() {
+        let cycle = (index / pattern.events.len()) as u64;
+        let event = &pattern.events[index % pattern.events.len()];
+        assert_eq!(voice.engine, *event.engine, "hit {index}");
+        let seed = event.synth_seed(cycle + 1);
+        assert_eq!(voice.controls["seed"] as u32, seed, "hit {index}");
+        for (name, value) in event.params() {
+            let sent = voice.controls[&name];
+            assert!((sent - value).abs() < 1e-6, "hit {index}: {name}");
+        }
+        // Later than without any pause.
+        let time = cycle as f64 * structure.cycle_seconds() + event.time;
+        let late = apart(voices[0].due, voice.due) - (time - pattern.events[0].time);
+        let step = cycle * steps + u64::from(event.step);
+        let before = pauses.iter().filter(|pause| **pause <= step).count();
+        if before > waits.len() {
+            assert_eq!(
+                before,
+                waits.len() + 1,
+                "hit {index}: no hit between pauses"
+            );
+            waits.push(late - waited);
+            waited = late;
+        }
+        assert!((late - waited).abs() < 1e-6, "hit {index}: {late}");
+    }
+    waits
 }
 
 impl Drop for Session {
