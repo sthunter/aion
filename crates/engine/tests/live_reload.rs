@@ -620,6 +620,12 @@ fn broken_files_are_reported_while_the_last_good_version_plays() {
     let parameter = |id: u32| format!("{}\n\n}}{{", text(id));
     let import = text(1).replace("steps.js", "later.js");
     let broken = [
+        (
+            "lib/steps.js",
+            "export const steps = 'x.-.'".to_owned(),
+            "export const steps = 'x...'".to_owned(),
+            "main.js:2: error: ",
+        ),
         ("main.js", parameter(1), text(1), "main.js:4: error: "),
         (
             "lib/steps.js",

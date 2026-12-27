@@ -1025,3 +1025,41 @@ fn hit_gates_do_not_change_the_next_hit_or_its_controls() {
         );
     }
 }
+
+#[test]
+fn ties_follow_swung_boundaries_on_every_repeat() {
+    let straight = eval_pattern(
+        "export default pattern({ bpm: 120 }, [
+        sound('bass').play('............ f---', { f: { duration: 0.04 } }),
+    ])",
+    );
+    assert_eq!(straight.events.len(), 1);
+    assert_eq!(straight.events[0].duration, Some(0.5));
+
+    let swung = eval_pattern(
+        "export default pattern({ bpm: 120, swing: 60 }, [
+        sound('bass', {}, { duration: 0.2 }).play('f | -- fx', { f: { gate: 0.03 } }),
+    ])",
+    );
+    // Last repeat starts at step 15 with no room for a dash.
+    for (hit, expected) in swung
+        .events
+        .iter()
+        .zip([0.4, 0.03, 0.2, 0.35, 0.03, 0.2, 0.4, 0.03, 0.2, 0.03])
+    {
+        assert!((hit.duration.unwrap() - expected).abs() < 1e-9, "{hit:?}");
+    }
+    assert_eq!(swung.events.len(), 10);
+}
+
+#[test]
+fn ties_need_a_preceding_sound_hit() {
+    for steps in ["-x", "x. | -"] {
+        assert_problem(
+            &format!("sound('bass').play('{steps}')"),
+            1,
+            "must follow a hit or tie",
+        );
+    }
+    assert_problem("midi(1).play('x-')", 1, "unknown step character");
+}

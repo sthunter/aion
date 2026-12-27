@@ -275,7 +275,7 @@ SynthDef(\tom, { |out = 0, amp = 0.7, seed = 0, voice = 0, gate = 1,
   - `seed`: a whole number, default 0. Another seed gives other noise.
   - `vary`: `true` changes the noise on each pattern cycle. Default `false`.
 - `sound(...).play(steps)` makes a track. Steps are 16th notes. `steps` is a
-  string of `x` (hit) and `.` (rest), ignoring whitespace and `|`, or an array
+  string of `x` (hit), `-` (tie) and `.` (rest), ignoring whitespace and `|`, or an array
   holding `null` for a rest and an object of params for a hit. A track shorter
   than the pattern repeats.
 - For a sound, `play(string, symbols)` maps each character in the dictionary
@@ -326,6 +326,24 @@ export default pattern({ bpm: 120, bars: 4, swing: 60 }, [
     | x... x... x..x x... |
   `),
   sound("hat").play("x......"),
+])
+```
+
+A dash holds the previous sound through that step without another attack.
+It must follow a hit or another dash. The last dash sets the release at the
+next swung step boundary, overriding seconds on the sound or hit. At 120 BPM,
+`f---` holds for half a second. A gate cannot keep an engine sounding after
+its own envelope ends, so this four-bar bassline sets a longer decay.
+
+```js
+const bass = sound("bass", { decay: 1 }, { duration: 0.08 })
+export default pattern({ bpm: 120, bars: 4, swing: 60 }, [
+  bass.play(`
+    | f--- .... ..c. f... |
+    | f--. ...c .a-- .... |
+    | a--- .... ..c. a... |
+    | c--. ...a .... f--- |
+  `, { f: { note: "F1" }, a: { note: "Ab1" }, c: { note: "C2" } }),
 ])
 ```
 

@@ -86,8 +86,11 @@ pub struct InspectedPattern {
 pub struct InspectedTrack {
     #[serde(flatten)]
     pub instrument: InspectedInstrument,
-    /// As written: `null` is a rest, and a hit holds what it overrides.
+    /// As written: `null` is a rest or tie, and a hit holds what it overrides.
     pub steps: Vec<Option<Params>>,
+    /// Zero-based positions of ties in steps.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ties: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -530,6 +533,7 @@ pub(crate) fn inspect_pattern(structure: &Structure) -> InspectedPattern {
                         },
                     },
                 },
+                ties: track.ties.clone(),
                 steps: track
                     .steps
                     .iter()

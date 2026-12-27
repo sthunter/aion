@@ -151,13 +151,24 @@
     return hits;
   };
 
-  const readStepString = (text, hits) => {
+  const readStepString = (text, hits, ties, sound) => {
+    let canTie = false;
     const steps = [];
     for (const [index, character] of [...text].entries()) {
+      if (character === "|" || character.trim() === "") continue;
+      if (character === "-" && sound) {
+        if (!canTie) {
+          throw new SyntaxError(`play(): tie at step ${steps.length + 1} must follow a hit or tie`);
+        }
+        ties.push(steps.length);
+        steps.push(null);
+        continue;
+      }
+      canTie = character !== ".";
       if (character === "x") steps.push([]);
       else if (character === ".") steps.push(null);
       else if (hits?.has(character)) steps.push(hits.get(character));
-      else if (character !== "|" && character.trim() !== "") {
+      else {
         throw new SyntaxError(
           `play(): unknown step character ${show(character)} at position ${index + 1}; ` +
             (hits ? "add it to the symbol dictionary" : 'use "x" for a hit and "." for a rest'),
@@ -203,15 +214,17 @@
     if (symbols !== undefined && (!instrument.sound || typeof written !== "string")) {
       throw new TypeError("play(): a symbol dictionary requires a sound and a step string");
     }
+    const ties = [];
     let steps;
     if (typeof written === "string") {
-      steps = readStepString(written, symbols === undefined ? undefined : readSymbols(symbols));
+      const hits = symbols === undefined ? undefined : readSymbols(symbols);
+      steps = readStepString(written, hits, ties, instrument.sound);
     } else if (Array.isArray(written)) steps = readStepArray(written, readStep);
     else {
       throw new TypeError(`play(): steps must be a string or an array, got ${show(written)}`);
     }
     if (steps.length === 0) throw new RangeError("play(): there are no steps");
-    return make("track", { ...instrument, steps, stack: callStack() });
+    return make("track", { ...instrument, steps, ties, stack: callStack() });
   };
 
   // Lets Rust copy a sound once, however often it is used.

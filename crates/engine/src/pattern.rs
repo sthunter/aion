@@ -64,9 +64,11 @@ pub enum Instrument {
 pub struct Track {
     pub instrument: Instrument,
     /// The steps as written, before repeating to fill the cycle: `None` is a
-    /// rest, and a hit holds its overrides: sound parameters and gate, or `note`
+    /// rest or tie, and a hit holds its overrides: sound parameters and gate, or `note`
     /// and `velocity` as whole numbers in the range of MIDI.
     pub steps: Vec<Option<Arc<Params>>>,
+    /// Sorted zero-based positions of dashes in the written steps.
+    pub(crate) ties: Vec<usize>,
     /// Whether each step used a note name, for engine validation only.
     pub(crate) named_pitches: Vec<bool>,
     /// The call of `play`.
@@ -234,13 +236,21 @@ impl Pattern {
                 );
             }
         }
-        if hits.is_empty() {
-            return;
-        }
         for event in &mut self.events {
-            let step = event.step as usize % self.structure.tracks[event.track].steps.len();
+            let track = &self.structure.tracks[event.track];
+            let step = event.step as usize % track.steps.len();
             if let Some(hit) = hits.get(&(event.track, step)) {
                 (event.overrides, event.duration) = hit.clone();
+            }
+            // An odd-length track can repeat on the opposite side of a swing pair.
+            let mut end = event.step + 1;
+            let mut next = step + 1;
+            while end < self.structure.steps() && track.ties.binary_search(&next).is_ok() {
+                end += 1;
+                next += 1;
+            }
+            if end > event.step + 1 {
+                event.duration = Some(self.structure.step_time(end) - event.time);
             }
         }
     }
@@ -266,10 +276,11 @@ impl Structure {
             let Track {
                 instrument,
                 steps,
+                ties,
                 named_pitches: _,
                 origin: _,
             } = old;
-            if *steps != new.steps {
+            if *steps != new.steps || *ties != new.ties {
                 return Some(Difference::Structure);
             }
             match instrument.difference(&new.instrument) {

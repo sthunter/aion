@@ -141,6 +141,7 @@ impl<'a> Reader<'a> {
                     instrument: self.instrument(&track)?,
                     steps,
                     named_pitches,
+                    ties: self.list(track.get("ties")?, |index: u32| Ok(index as usize))?,
                     origin: self.origin(&track)?,
                 })
             })?,
