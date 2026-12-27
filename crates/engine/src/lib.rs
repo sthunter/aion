@@ -21,4 +21,5 @@ pub mod render;
 pub mod report;
 pub mod sclang;
 pub mod supercollider;
+pub mod timeline;
 pub mod wav;

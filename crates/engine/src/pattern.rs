@@ -313,16 +313,11 @@ impl Structure {
     }
 
     fn seconds(&self, steps: f64) -> f64 {
-        steps * 15.0 / self.bpm
+        steps_to_seconds(self.bpm, steps)
     }
 
     fn step_time(&self, step: u32) -> f64 {
-        let delay = if step % 2 == 1 {
-            (self.swing - STRAIGHT_SWING) / STRAIGHT_SWING
-        } else {
-            0.0
-        };
-        self.seconds(f64::from(step) + delay)
+        step_time(self.bpm, self.swing, step)
     }
 
     fn events(&self) -> (Vec<Event>, Vec<Note>) {
@@ -393,6 +388,20 @@ impl Event {
         let limit = u64::from(SYNTH_SEED_LIMIT);
         ((u64::from(self.base_seed) + cycle % limit) % limit) as u32
     }
+}
+
+/// When a step starts, in seconds from the first one.
+pub fn step_time(bpm: f64, swing: f64, step: u32) -> f64 {
+    let delay = if step % 2 == 1 {
+        (swing - STRAIGHT_SWING) / STRAIGHT_SWING
+    } else {
+        0.0
+    };
+    steps_to_seconds(bpm, f64::from(step) + delay)
+}
+
+fn steps_to_seconds(bpm: f64, steps: f64) -> f64 {
+    steps * 15.0 / bpm
 }
 
 /// `base` with `overrides` on top.

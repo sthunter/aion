@@ -14,6 +14,7 @@ use aion_engine::pattern::STEPS_PER_BAR;
 use aion_engine::play::Start;
 use unicode_width::UnicodeWidthChar;
 
+pub mod live;
 pub mod theme;
 
 use theme::{Palette, Role, Theme};

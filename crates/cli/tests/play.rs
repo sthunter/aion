@@ -479,9 +479,8 @@ fn line_logs_and_json_read_no_input_and_write_no_control_codes() {
     }
 }
 
-/// `aion play` in a terminal of its own, which `script` makes. Returns all
-/// that it showed, after Ctrl-C.
-fn in_a_terminal(library: &TempDir, config: &std::path::Path, flags: &[&str]) -> String {
+/// `aion play` in a terminal of its own, which `script` makes.
+fn terminal(library: &TempDir, config: &std::path::Path, flags: &[&str]) -> Playing {
     let mut command = Command::new("/usr/bin/script");
     command
         .args(["-q", "/dev/null", env!("CARGO_BIN_EXE_aion")])
@@ -495,19 +494,124 @@ fn in_a_terminal(library: &TempDir, config: &std::path::Path, flags: &[&str]) ->
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut aion = Playing::spawn(&mut command);
-    let mut output = String::new();
-    while !output.contains("cycle 1, bar 2") && !output.contains(r#""bar":2"#) {
-        output += &(aion.line().expect(&output) + "\n");
+    Playing::spawn(&mut command)
+}
+
+/// Reads what it shows until it has said `text`.
+fn read_until(aion: &mut Playing, output: &mut String, text: &str) {
+    let start = output.len();
+    while !output[start..].contains(text) {
+        let line = aion.line();
+        *output += &(line.unwrap_or_else(|| panic!("{text:?}: {output}")) + "\n");
     }
-    // Ctrl-C, typed into that terminal.
+}
+
+/// Types Ctrl-C into the terminal, and reads the rest.
+fn stop_in_terminal(aion: &mut Playing, output: &mut String) {
     let input = aion.child.stdin.as_mut().unwrap();
     input.write_all(b"\x03").unwrap();
     while let Some(line) = aion.line() {
-        output += &(line + "\n");
+        *output += &(line + "\n");
     }
     assert!(aion.wait().success(), "{output}");
+}
+
+/// All that a run into the second bar shows, up to Ctrl-C.
+fn in_a_terminal(library: &TempDir, config: &std::path::Path, flags: &[&str]) -> String {
+    let mut aion = terminal(library, config, flags);
+    let mut output = String::new();
+    let second_bar = match flags {
+        [] => "bar 2/2",
+        ["--json"] => r#""bar":2"#,
+        _ => "cycle 1, bar 2",
+    };
+    read_until(&mut aion, &mut output, second_bar);
+    stop_in_terminal(&mut aion, &mut output);
     output
+}
+
+#[test]
+fn a_terminal_shows_one_grid_that_follows_saves_and_goes_away() {
+    let library = library(PATTERN);
+    let config = library.path().join("config");
+    let save = |text: &str| fs::write(library.path().join("main.js"), text).unwrap();
+    let mut aion = terminal(&library, &config, &[]);
+    let mut output = String::new();
+    read_until(&mut aion, &mut output, "loop 2");
+    assert!(output.contains("Audio, muted  "), "{output}");
+    assert!(output.contains("480 BPM    swing 50%    bar 1/2    loop 1"));
+    save("oops(");
+    read_until(&mut aion, &mut output, "last valid pattern");
+    save(&PATTERN.replace("bpm: 480", "bpm: 240"));
+    read_until(&mut aion, &mut output, "240 BPM");
+    read_until(&mut aion, &mut output, "Reloaded");
+    // Taken from what is on the screen at the end: the block is gone.
+    stop_in_terminal(&mut aion, &mut output);
+    let last = output.trim_end().lines().last().unwrap();
+    let last = last.rsplit(['\r', 'K']).next().unwrap();
+    assert!(last.starts_with("stopped main.js in loop 1, "), "{last:?}");
+    assert_eq!(output.matches("stopped").count(), 1, "{output}");
+    let full = "aion: could not evaluate main.js; what played before goes on";
+    assert_eq!(output.matches(full).count(), 1, "{output}");
+    assert_eq!(output.matches("main.js:1: error: ").count(), 1, "{output}");
+    // No line log, no modes of the terminal, and nothing that does not work yet.
+    for absent in ["cycle ", "\x1b[?", "Space"] {
+        assert!(!output.contains(absent), "{absent:?}: {output}");
+    }
+    assert_clean(&library, 1);
+
+    // A sound has no grid.
+    let mut aion = terminal(&library, &config, &["--sound", "low"]);
+    let mut output = String::new();
+    read_until(&mut aion, &mut output, "low: tone { freq: 50 }, seed 7");
+    stop_in_terminal(&mut aion, &mut output);
+    assert!(output.ends_with("stopped\n"), "{output:?}");
+    assert!(!output.contains('\x1b'), "{output:?}");
+}
+
+/// Nobody reads what the terminal shows, until its buffers are full and `aion`
+/// cannot print any more.
+#[test]
+fn a_terminal_that_takes_nothing_does_not_hold_up_a_dense_pattern() {
+    let name = format!("aion-cli-stalled-{}", std::process::id());
+    let (sender, received) = mpsc::channel();
+    let client = Client::new(&name).unwrap();
+    let _port = client
+        .virtual_destination(&name, move |packets| {
+            let now = Instant::now();
+            for packet in packets.iter() {
+                let _ = sender.send((now, packet.data().to_vec()));
+            }
+        })
+        .unwrap();
+    // A step takes 62.5 ms, with a note on each track.
+    const STEP: f64 = 0.0625;
+    let library = library(
+        "export default pattern({ bpm: 240 }, Array.from({ length: 16 }, (_, index) =>
+            midi(index + 1).play('xxxx')))",
+    );
+    let config = library.path().join("config");
+    let mut aion = terminal(&library, &config, &["--midi", &name]);
+    // The notes of the first channel.
+    let mut times = Vec::new();
+    while times.len() < 160 {
+        let (time, bytes) = received.recv_timeout(Duration::from_secs(30)).unwrap();
+        let notes = bytes.iter().filter(|byte| **byte == 0x90).count();
+        times.extend(std::iter::repeat_n(time, notes));
+    }
+    for (index, time) in times.iter().enumerate() {
+        let expected = index as f64 * STEP;
+        let error = (*time - times[0]).as_secs_f64() - expected;
+        assert!(error.abs() < 0.05, "step {index}: {error}");
+    }
+    let mut output = String::new();
+    stop_in_terminal(&mut aion, &mut output);
+    assert!(!output.contains("held up"), "{output}");
+    // It was stuck for most of the time, and did not catch up.
+    let frames = output.matches("Ctrl-C stop").count();
+    assert!(frames < times.len() / 2, "{frames}");
+    assert_eq!(output.matches("stopped main.js").count(), 1, "{output}");
+    assert_clean(&library, 1);
 }
 
 #[test]
@@ -524,7 +628,7 @@ fn only_an_interactive_start_reads_the_theme_that_all_libraries_share() {
         assert_eq!(warnings(&output), 1, "{output}");
         assert!(output.contains(r#"unknown role "accent""#), "{output}");
         // And it plays on.
-        assert!(output.contains("stopped"), "{output}");
+        assert!(output.contains("stopped main.js"), "{output}");
     }
     let [library, _] = &libraries;
     for flag in ["--plain", "--json"] {

@@ -1,0 +1,409 @@
+//! The block of lines that follows a pattern while it plays.
+//!
+//! It stays in the ordinary screen, below whatever the shell printed. Between
+//! two frames the cursor rests on the first row of the block. So a terminal that
+//! wraps lines anew after a resize takes the cursor along with the block, and
+//! nothing above the cursor ever has to be touched. No terminal mode is changed,
+//! so there is none to restore.
+//!
+//! [`Monitor`] has no clock and no terminal: it is told what happened, and gives
+//! the text to print for a time and a size. It only knows the present. Frames
+//! that a slow terminal had no time for are never made.
+
+use std::io::Write;
+use std::sync::mpsc::Receiver;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use aion_engine::osc::between;
+use aion_engine::play::{Change, Line, Start};
+use aion_engine::timeline::{Moment, Timeline};
+
+use super::{At, Size, Style, Text, View, frame, startup};
+
+/// The shortest time between two frames: at most 30 in a second.
+const FRAME: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(30));
+
+/// How long a change of the size can go unnoticed.
+const POLL: Duration = Duration::from_millis(100);
+
+/// How long it says that a save was loaded.
+const NOTICE: Duration = Duration::from_secs(2);
+
+/// How many errors and warnings wait for a terminal that is slow to print.
+const MAX_MESSAGES: usize = 100;
+
+/// What is on the screen, and what is still to be put there.
+pub struct Monitor {
+    timeline: Timeline,
+    style: Style,
+    /// `None` until audio runs.
+    start: Option<Start>,
+    /// Whether the start was printed.
+    is_announced: bool,
+    /// What to print above the block, each once.
+    messages: Vec<String>,
+    /// How many there was no room for.
+    left_out: usize,
+    /// When a save was loaded.
+    reloaded: Option<u64>,
+    /// The pattern that was heard last, see [`aion_engine::timeline::Bar`].
+    revision: u64,
+    clipping: Clipping,
+    /// Where the playhead was last.
+    at: Option<At>,
+    /// Whether something happened since the last frame.
+    is_fresh: bool,
+    is_over: bool,
+    drawn: Option<Drawn>,
+}
+
+/// The block on the screen.
+struct Drawn {
+    lines: Vec<String>,
+    size: Size,
+    /// When it was made.
+    at: u64,
+}
+
+/// The engine reports it once in each bar that has it.
+#[derive(Default)]
+struct Clipping {
+    /// What to show, until a whole bar went by without any.
+    over_db: Option<f64>,
+    is_in_this_bar: bool,
+    bars: u64,
+    loudest: f64,
+}
+
+impl Monitor {
+    pub fn new(timeline: Timeline, style: Style) -> Self {
+        Self {
+            timeline,
+            style,
+            start: None,
+            is_announced: false,
+            messages: Vec::new(),
+            left_out: 0,
+            reloaded: None,
+            revision: 0,
+            clipping: Clipping::default(),
+            at: None,
+            is_fresh: false,
+            is_over: false,
+            drawn: None,
+        }
+    }
+
+    /// Takes in what the player told at `now`.
+    pub fn hear(&mut self, line: Line, now: u64) {
+        self.is_fresh = true;
+        match line {
+            Line::Start(start) => self.start = Some(start),
+            // The timeline says where the bars are.
+            Line::Bar { .. } => {
+                if !std::mem::take(&mut self.clipping.is_in_this_bar) {
+                    self.clipping.over_db = None;
+                }
+            }
+            Line::Clip { over_db } => {
+                let clipping = &mut self.clipping;
+                clipping.over_db = Some(over_db);
+                clipping.is_in_this_bar = true;
+                clipping.bars += 1;
+                clipping.loudest = clipping.loudest.max(over_db);
+            }
+            // A new pattern is only there once it is heard.
+            Line::Reload(reload) if reload.change == Change::Structural => {}
+            Line::Reload(_) => self.reloaded = Some(now),
+            Line::Warning(warning) => self.say(&warning.to_string()),
+            Line::Error {
+                message,
+                diagnostics,
+                ..
+            } => {
+                self.reloaded = None;
+                let mut text = String::new();
+                for diagnostic in diagnostics {
+                    text.push_str(&format!("{diagnostic}\n"));
+                }
+                self.say(&format!("{text}aion: {message}"));
+            }
+            Line::Stop { .. } => self.is_over = true,
+            // Only a pattern gets a monitor.
+            Line::Sound(_) => {}
+        }
+    }
+
+    /// Prints `text` above the block with the next frame.
+    fn say(&mut self, text: &str) {
+        if self.messages.len() < MAX_MESSAGES {
+            self.messages.push(printable(text, self.style));
+        } else {
+            self.left_out += 1;
+        }
+    }
+
+    /// The text that brings the terminal up to date, if it is not. Once playing
+    /// is over, it takes the block away and says so.
+    pub fn draw(&mut self, now: u64, size: Size) -> Option<String> {
+        if !self.is_over && !self.time_to_frame(now).is_zero() {
+            return None;
+        }
+        self.is_fresh = false;
+        let moment = self.timeline.look(now);
+        self.follow(&moment, now);
+        let lines = if self.is_over {
+            Vec::new()
+        } else {
+            self.lines(&moment, now, size)
+        };
+
+        let mut above = String::new();
+        if let Some(start) = self.start.as_ref().filter(|_| !self.is_announced) {
+            self.is_announced = true;
+            for line in startup(start, size, self.style) {
+                above += &format!("{line}\r\n");
+            }
+        }
+        for message in self.messages.drain(..) {
+            above += &message;
+        }
+        if self.left_out > 0 {
+            let count = std::mem::take(&mut self.left_out);
+            above += &format!("({count} more messages while the terminal was too slow)\r\n");
+        }
+        if self.is_over {
+            above += &format!("{}\r\n", self.summary());
+        }
+
+        let old = self.drawn.take();
+        let is_same = old
+            .as_ref()
+            .is_some_and(|old| old.lines == lines && old.size == size);
+        if above.is_empty() && (is_same || old.is_none() && lines.is_empty()) {
+            self.drawn = old;
+            return None;
+        }
+        let mut text = "\r".to_owned();
+        let mut rows = old.as_ref().map_or(0, |old| old.lines.len());
+        if rows > 0 && old.is_some_and(|old| old.size != size) {
+            // The rows may have been wrapped or cut, so nobody knows how many
+            // there are. But they start here, and they are the last ones.
+            text += "\x1b[J";
+            rows = 0;
+        } else if !above.is_empty() {
+            text += &block(&[], rows);
+            rows = 0;
+        }
+        text += &above;
+        text += &block(&lines, rows);
+        self.drawn = Some(Drawn {
+            lines,
+            size,
+            at: now,
+        });
+        Some(text)
+    }
+
+    /// Notes where the pattern is, and whether a new one was just heard.
+    fn follow(&mut self, moment: &Moment, now: u64) {
+        let Some((bar, _)) = &moment.heard else {
+            return;
+        };
+        if bar.revision != self.revision {
+            self.revision = bar.revision;
+            self.reloaded = Some(now);
+        }
+        self.at = position(moment);
+    }
+
+    fn lines(&self, moment: &Moment, now: u64, size: Size) -> Vec<String> {
+        let Some(start) = &self.start else {
+            return Vec::new();
+        };
+        let heard = moment.heard.as_ref().map(|(bar, _)| &*bar.pattern);
+        let Some(pattern) = heard.or(start.pattern.as_ref()) else {
+            return Vec::new();
+        };
+        let view = View {
+            file: &start.file,
+            pattern,
+            at: self.at,
+            paused: false,
+            muted: start.silent,
+            // T-56 reads them.
+            keys: false,
+            pending: moment.pending,
+            reloaded: !self.notice_left(now).is_zero(),
+            clipping: self.clipping.over_db,
+            failure: moment.failure.as_ref(),
+        };
+        frame(&view, size, self.style)
+    }
+
+    fn summary(&self) -> String {
+        let mut text = "stopped".to_owned();
+        if let Some(start) = &self.start {
+            text += &format!(" {}", start.file);
+        }
+        if let Some(At { cycle, bar, .. }) = self.at {
+            text += &format!(" in loop {cycle}, bar {bar}");
+        }
+        let Clipping { bars, loudest, .. } = self.clipping;
+        if bars > 0 {
+            let plural = if bars == 1 { "" } else { "s" };
+            text += &format!("; clipped in {bars} bar{plural}, up to {loudest:.1} dB too loud");
+        }
+        Text::new(UNCUT, self.style).clean(&text)
+    }
+
+    /// How long until the next look at the clock can change anything.
+    pub fn wait(&self, now: u64) -> Duration {
+        let mut wait = POLL;
+        let moment = self.timeline.look(now);
+        // Printing can take so long that the last frame is old by now.
+        let is_old = position(&moment).is_some_and(|at| self.at != Some(at));
+        if self.is_fresh || is_old {
+            wait = Duration::ZERO;
+        }
+        if let Some(next) = moment.next {
+            wait = wait.min(between(now, next));
+        }
+        let notice = self.notice_left(now);
+        if !notice.is_zero() {
+            wait = wait.min(notice);
+        }
+        wait.max(self.time_to_frame(now))
+    }
+
+    fn time_to_frame(&self, now: u64) -> Duration {
+        self.drawn
+            .as_ref()
+            .map_or(Duration::ZERO, |drawn| left(FRAME, drawn.at, now))
+    }
+
+    fn notice_left(&self, now: u64) -> Duration {
+        self.reloaded
+            .map_or(Duration::ZERO, |since| left(NOTICE, since, now))
+    }
+}
+
+fn position(moment: &Moment) -> Option<At> {
+    moment.heard.as_ref().map(|(bar, step)| At {
+        cycle: bar.cycle,
+        bar: bar.bar,
+        step: *step,
+    })
+}
+
+/// What is left at `now` of a time that began at `since`. Nothing if the clock
+/// was set back since.
+fn left(time: Duration, since: u64, now: u64) -> Duration {
+    if between(now, since).is_zero() {
+        time.saturating_sub(between(since, now))
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// For text that goes into the scrollback, where the terminal wraps it.
+const UNCUT: Size = Size {
+    width: usize::MAX,
+    height: usize::MAX,
+};
+
+/// All of a message, without anything that would move the cursor elsewhere.
+fn printable(message: &str, style: Style) -> String {
+    let text = Text::new(UNCUT, style);
+    let lines = message.lines();
+    lines
+        .map(|line| format!("{}\r\n", text.clean(&line.replace('\t', "    "))))
+        .collect()
+}
+
+/// Writes `lines` from the row of the cursor on, clears what is left of the
+/// `rows` that were there, and goes back to the first row.
+fn block(lines: &[String], rows: usize) -> String {
+    let rows = rows.max(lines.len());
+    let mut text = String::new();
+    for row in 0..rows {
+        if row > 0 {
+            text.push_str("\r\n");
+        }
+        text.push_str(lines.get(row).map_or("", String::as_str));
+        text.push_str("\x1b[K");
+    }
+    if rows > 1 {
+        text.push_str(&format!("\x1b[{}A", rows - 1));
+    }
+    if rows > 0 {
+        text.push('\r');
+    }
+    text
+}
+
+/// Where the lines of the player meet the terminal. They come in on one thread
+/// and are drawn on another, which alone waits for a terminal that is slow.
+pub struct Desk {
+    monitor: Mutex<Monitor>,
+    news: Condvar,
+    now: fn() -> u64,
+}
+
+impl Desk {
+    /// `now` is the clock that the player goes by.
+    pub fn new(monitor: Monitor, now: fn() -> u64) -> Self {
+        Self {
+            monitor: Mutex::new(monitor),
+            news: Condvar::new(),
+            now,
+        }
+    }
+
+    /// Never held while anything is printed.
+    fn monitor(&self) -> MutexGuard<'_, Monitor> {
+        self.monitor.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes in the lines until there are no more.
+    pub fn listen(&self, lines: Receiver<Line>) {
+        for line in lines {
+            self.monitor().hear(line, (self.now)());
+            self.news.notify_one();
+        }
+        // Also if the player went without a last line.
+        self.monitor().is_over = true;
+        self.news.notify_one();
+    }
+
+    /// Draws until playing is over. Returns whether everything was printed, and
+    /// stops at once if something was not.
+    pub fn draw(&self, output: &mut impl Write, size: impl Fn() -> Size) -> bool {
+        let mut monitor = self.monitor();
+        loop {
+            let text = monitor.draw((self.now)(), size());
+            let is_over = monitor.is_over;
+            if let Some(text) = text {
+                drop(monitor);
+                let printed = output.write_all(text.as_bytes());
+                if printed.and_then(|()| output.flush()).is_err() {
+                    return false;
+                }
+                monitor = self.monitor();
+            }
+            if is_over {
+                return true;
+            }
+            if monitor.is_over {
+                continue;
+            }
+            let wait = monitor.wait((self.now)());
+            let waited = self.news.wait_timeout(monitor, wait);
+            monitor = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,6 +6,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use aion_engine::js;
 use aion_engine::live::Preview;
@@ -58,6 +59,45 @@ fn hits_keep_the_beat_over_many_bars() {
     }
     // `scsynth` had each of them in time: it works up to 30 ms ahead.
     assert!(early > 0.04, "{early}");
+}
+
+/// What a display shows is what the voices do, by the same clock.
+#[test]
+fn the_timeline_has_the_times_of_the_hits_and_every_step_between_them() {
+    let library = library(
+        "const blip = sound('blip', { length: 0.02 })
+        export default pattern({ bpm: 211.3, bars: 2, swing: 64 }, [
+            blip.play('x..x .... .... .... .x.. .... .... ...x'),
+        ])",
+    );
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    let mut steps = Vec::new();
+    let mut last = None;
+    while steps.len() < 5 * 16 {
+        let moment = session.timeline.look(osc::now());
+        assert!(!moment.pending);
+        assert_eq!(moment.failure, None);
+        if let Some((bar, step)) = moment.heard
+            && last != Some((bar.at, step))
+        {
+            last = Some((bar.at, step));
+            steps.push((bar, step));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    session.finish(Reason::Interrupted);
+    let voices = session.voices();
+    let mut hits = voices.iter();
+    for (index, (bar, step)) in steps.into_iter().enumerate() {
+        let index = index as u32;
+        assert_eq!(bar.cycle, u64::from(index / 32) + 1);
+        assert_eq!((bar.bar, step), (index / 16 % 2 + 1, index % 16));
+        assert_eq!(bar.revision, 0);
+        if [0, 3, 17, 31].contains(&(index % 32)) {
+            let error = apart(bar.time_of(step), hits.next().unwrap().due);
+            assert!(error.abs() < 1e-6, "step {index}: {error}");
+        }
+    }
 }
 
 /// The stretches of a recording where the level is above `level`, as where they

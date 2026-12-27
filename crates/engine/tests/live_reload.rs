@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use aion_engine::diagnostic::Diagnostic;
 use aion_engine::js;
 use aion_engine::live::Preview;
 use aion_engine::osc::{self, Arg, message};
@@ -494,6 +495,159 @@ fn undoing_a_change_before_its_bar_leaves_the_pattern_alone() {
     assert_only_bars(&lines);
     session.finish(Reason::Interrupted);
     assert_plays_in_turn(&session.voices(), &[(None, before)]);
+}
+
+/// The `id` of the first track of the pattern that is heard, where its bar
+/// starts, and whether another one is to come.
+fn shown(session: &Session) -> (f64, u64, bool) {
+    let moment = session.timeline.look(osc::now());
+    let (bar, _) = moment.heard.expect("nothing is heard yet");
+    let sound = bar.pattern.tracks[0].sound().unwrap();
+    (sound.params["id"], bar.at, moment.pending)
+}
+
+#[test]
+fn a_new_pattern_is_pending_until_it_is_heard() {
+    let text = |steps: &str, id: u32| {
+        format!(
+            "export default pattern({{ bpm: 120 }}, [
+                sound('hold', {{ id: {id} }}).play('{steps}'),
+            ])"
+        )
+    };
+    // Bars of 2 seconds.
+    let library = library(&text("x...", 1));
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_bar((1, 1));
+    let (_, first, pending) = shown(&session);
+    assert!(!pending);
+
+    // A parameter is no reason to wait.
+    save(&library, "main.js", &text("x...", 2));
+    assert_eq!(session.next_reload().change, Change::Parameter);
+    assert!(!shown(&session).2);
+
+    // Two saves soon after each other.
+    for (steps, id) in [("xx..", 3), ("xxx.", 4)] {
+        save(&library, "main.js", &text(steps, id));
+        assert_eq!(session.next_reload().change, Change::Structural);
+        let (id, at, pending) = shown(&session);
+        assert_eq!((id, at, pending), (1.0, first, true));
+    }
+    let new = loop {
+        let (id, at, pending) = shown(&session);
+        if at != first {
+            assert_eq!((id, pending), (4.0, false));
+            break at;
+        }
+        assert_eq!((id, pending), (1.0, true));
+    };
+    assert!((apart(first, new) - 2.0).abs() < 1e-6);
+
+    // Undone.
+    save(&library, "main.js", &text("x.x.", 5));
+    assert_eq!(session.next_reload().change, Change::Structural);
+    assert_eq!(shown(&session), (4.0, new, true));
+    save(&library, "main.js", &text("xxx.", 4));
+    assert_eq!(session.next_reload().change, Change::None);
+    assert_eq!(shown(&session), (4.0, new, false));
+    session.wait_for_bar((2, 1));
+    sleep(50);
+    let (id, _, pending) = shown(&session);
+    assert_eq!((id, pending), (4.0, false));
+    session.finish(Reason::Interrupted);
+    assert!(with_id(&session.voices(), 5.0).is_empty());
+}
+
+/// Many of the saves come after the next bar was sent, and some of them after a
+/// new pattern was sent that is not heard yet.
+#[test]
+fn whenever_it_is_saved_the_timeline_shows_what_is_heard() {
+    // Bars of 250 ms.
+    let text = |id: u32| {
+        let steps = ["x.xx", "xx.x", "x..x"][id as usize % 3];
+        format!(
+            "export default pattern({{ bpm: 960 }}, [
+                sound('hold', {{ id: {id} }}).play('{steps}'),
+            ])"
+        )
+    };
+    let library = library(&text(0));
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_bar((1, 1));
+    let mut seen = BTreeMap::new();
+    let mut late = 0;
+    for id in 1..=24 {
+        let saved = Instant::now();
+        save(&library, "main.js", &text(id));
+        let mut is_told = false;
+        while !is_told || saved.elapsed() < Duration::from_millis(263) {
+            for line in session.lines.try_iter() {
+                if let Line::Reload(reload) = line {
+                    assert_eq!(reload.change, Change::Structural);
+                    is_told = true;
+                    // Sent before the save was loaded, and not heard yet.
+                    let (shown, ..) = shown(&session);
+                    late += u32::from(shown < f64::from(id) - 1.0);
+                }
+            }
+            let (shown, at, pending) = shown(&session);
+            seen.insert(at, shown);
+            if is_told {
+                assert_eq!(pending, shown != f64::from(id), "{id}: {shown}");
+            }
+            sleep(1);
+        }
+    }
+    // The test did cover such saves.
+    assert!(late > 0);
+    session.finish(Reason::Interrupted);
+    // Each bar starts with a hit.
+    let voices = session.voices();
+    assert!(seen.len() > 20);
+    for (at, id) in seen {
+        let first = voices
+            .iter()
+            .find(|voice| apart(at, voice.due).abs() < 1e-6);
+        assert_eq!(first.unwrap().controls["id"], id);
+    }
+}
+
+/// What is wrong now, not what was reported last.
+#[test]
+fn the_timeline_names_a_failure_until_it_is_mended() {
+    let good = "export default pattern({ bpm: 240 }, [sound('hold', { id: 1 }).play('x...')])";
+    let library = library(good);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_bar((1, 1));
+    let failure = |session: &Session| session.timeline.look(osc::now()).failure;
+    assert_eq!(failure(&session), None);
+
+    save(&library, "main.js", "\n\nnope()");
+    let error = session.next_error();
+    let problem = failure(&session).unwrap();
+    assert_eq!(problem, error.diagnostics[0]);
+    assert_eq!(problem.file.as_deref(), Some("main.js"));
+    assert_eq!(problem.line, Some(3));
+
+    // An engine breaks too, and stays broken when the pattern is mended.
+    save(&library, "engines/hold.scd", "SynthDef(\\hold, {");
+    session.next_error();
+    let is_engine =
+        |problem: Option<Diagnostic>| problem.unwrap().file.as_deref() == Some("engines/hold.scd");
+    assert!(is_engine(failure(&session)));
+    save(&library, "main.js", good);
+    sleep(600);
+    assert!(is_engine(failure(&session)));
+    assert_eq!(shown(&session).0, 1.0);
+
+    save(&library, "engines/hold.scd", HOLD);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while failure(&session).is_some() {
+        assert!(Instant::now() < deadline, "{:?}", failure(&session));
+        sleep(10);
+    }
+    session.finish(Reason::Interrupted);
 }
 
 #[test]
