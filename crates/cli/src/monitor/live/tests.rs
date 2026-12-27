@@ -518,6 +518,65 @@ fn a_pause_shows_the_step_that_comes_next() {
     fake.screen.assert_hides("pending");
 }
 
+/// The last line names what was heard last, not what would have come next.
+#[test]
+fn stopping_while_paused_names_the_bar_that_was_played() {
+    let [old, new] = ["x...", "xx.."].map(|steps| slow(50.0, steps));
+    let bar = |pattern: &InspectedPattern, start: f64, cycle: u64, revision: u64| Bar {
+        at: at(start),
+        cycle,
+        bar: 1,
+        revision,
+        pattern: Arc::new(pattern.clone()),
+    };
+    let stopped = |fake: &mut Fake, time: f64| {
+        fake.hear(Line::Stop {
+            reason: Reason::Interrupted,
+        });
+        fake.go(time);
+        fake.screen.text().last().unwrap().clone()
+    };
+    let paused = |held: Bar| {
+        let mut fake = Fake::new(&old);
+        fake.bar(&old, 4000.0, (3, 1), 0);
+        fake.go(5900.0);
+        fake.timeline.hold(held, 0);
+        fake.go(6010.0);
+        fake.screen.assert_shows("Paused");
+        fake
+    };
+    // The bar after it, and a pattern that waits.
+    for held in [bar(&old, 6000.0, 4, 0), bar(&new, 6000.0, 1, 1)] {
+        let mut fake = paused(held.clone());
+        assert_eq!(
+            stopped(&mut fake, 7000.0),
+            "stopped relay.js in loop 3, bar 1"
+        );
+
+        // Playing goes on, but nothing is heard yet.
+        let mut fake = paused(held.clone());
+        let moved = Bar {
+            at: at(8000.0),
+            ..held
+        };
+        fake.timeline.resume(moved.clone(), 0, at(7900.0));
+        fake.timeline.add(moved, at(7900.0));
+        fake.go(7950.0);
+        fake.screen.assert_shows("Playing");
+        fake.screen.assert_hides("Reloaded");
+        assert_eq!(
+            stopped(&mut fake, 7960.0),
+            "stopped relay.js in loop 3, bar 1"
+        );
+    }
+
+    // Paused before anything was heard.
+    let mut fake = Fake::new(&old);
+    fake.timeline.hold(bar(&old, 0.0, 1, 0), 0);
+    fake.go(10.0);
+    assert_eq!(stopped(&mut fake, 20.0), "stopped relay.js");
+}
+
 #[test]
 fn a_failure_stays_until_the_recovery_and_is_printed_in_full_once() {
     let pattern = slow(50.0, "x...");

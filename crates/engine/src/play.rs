@@ -511,22 +511,19 @@ impl Course {
     }
 }
 
-/// A pause that was asked for.
-struct Pause {
-    /// The first step that is left out, and the one to go on with. Counts over
-    /// all cycles.
-    step: u64,
-    stage: Stage,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    /// Nothing has changed yet, so it can still be called off.
+/// A pause that was asked for. Its step is the first one that is left out, and
+/// the one to go on with. It counts over all cycles.
+#[derive(Clone, Copy)]
+enum Pause {
+    /// Nothing has changed yet, so it can still be called off. There is no step
+    /// yet either: which one it can be depends on what is sent until then, on
+    /// when the pattern started, which a stall moves, and on which one plays.
     Planned,
-    /// All voices were told to end at the step.
-    Released,
+    /// All voices were told to end at this step. From here on, nothing is sent,
+    /// and the times of the pattern stay as they are.
+    Released(u64),
     /// The time of the step has come.
-    Held,
+    Held(u64),
 }
 
 /// The bar lines that were sent, until they are printed.
@@ -625,72 +622,96 @@ impl Player<'_> {
         loop {
             if let Some(update) = self.update.take() {
                 self.apply(update, &mut course.pattern, &mut course.next);
-                if let Some(pause) = pause.as_ref().filter(|p| p.stage == Stage::Held) {
-                    self.show_held(&course, pause);
+                if let Some(Pause::Held(step)) = pause {
+                    self.show_held(&course, step);
                 }
             }
 
             self.is_pause_wanted = self.timeline.is_pause_wanted();
-            match &pause {
-                None if self.is_pause_wanted => {
-                    pause = Some(Pause {
-                        step: course.next_free(now()),
-                        stage: Stage::Planned,
-                    });
-                }
-                Some(Pause { stage, step }) if !self.is_pause_wanted => match stage {
-                    Stage::Planned => pause = None,
-                    // The voices were told to end, so it has to come to that.
-                    Stage::Released => {}
-                    Stage::Held => {
-                        // What was loaded before counts.
-                        self.update = self.updates.try_recv().ok();
-                        if self.update.is_some() {
-                            continue;
-                        }
-                        if self.stop.load(Ordering::Relaxed) {
-                            return Err(Halt::Interrupted);
-                        }
-                        self.resume(&mut course, *step, preview);
-                        pause = None;
+            match pause {
+                None if self.is_pause_wanted => pause = Some(Pause::Planned),
+                Some(Pause::Planned) if !self.is_pause_wanted => pause = None,
+                // If the voices were told to end, it has to come to that first.
+                Some(Pause::Held(step)) if !self.is_pause_wanted => {
+                    // What was loaded before counts.
+                    self.update = self.updates.try_recv().ok();
+                    if self.update.is_some() {
+                        continue;
                     }
-                },
+                    if self.stop.load(Ordering::Relaxed) {
+                        return Err(Halt::Interrupted);
+                    }
+                    self.resume(&mut course, step, preview);
+                    pause = None;
+                }
+                _ => {}
+            }
+
+            match pause {
+                Some(Pause::Released(step)) => {
+                    let time = course.time_of(step);
+                    let now = now();
+                    if between(now, time).is_zero() {
+                        // They all come before the step.
+                        self.begin_bars(&mut upcoming, now);
+                        self.show_held(&course, step);
+                        pause = Some(Pause::Held(step));
+                    } else {
+                        self.idle(time, &mut upcoming)?;
+                    }
+                    continue;
+                }
+                Some(Pause::Held(_)) => {
+                    self.idle(after(now(), LOOKAHEAD), &mut upcoming)?;
+                    continue;
+                }
                 _ => {}
             }
 
             let (next_seconds, item) = course.position.next(&course.pattern);
-            if let Some(pause) = &mut pause {
-                let end = course.pattern.structure.time_of(pause.step);
-                // Everything before the step was sent.
-                if next_seconds > end - SAME_TIME {
-                    self.hold(&mut course, pause, &mut upcoming)?;
-                    continue;
-                }
-            }
 
             // Being a little late is made up for. But after the computer slept
             // or this process was suspended, it would play all that was missed
             // at once.
-            let late = between(after(course.start, seconds(next_seconds)), now());
+            let looked = now();
+            let late = between(after(course.start, seconds(next_seconds)), looked);
             if late > LOOKAHEAD {
                 let by = late + self.lookahead;
                 course.start = after(course.start, by);
-                self.timeline.hold_up(by, now());
+                self.timeline.hold_up(by, looked);
                 self.warn(Diagnostic::warning(format!(
                     "playback was held up for {:.1} seconds; it goes on from where it was",
                     late.as_secs_f64()
                 )));
             }
+
+            if let Some(Pause::Planned) = pause {
+                // By the same look at the clock, so that a stall in between
+                // does not count as time that was played.
+                let step = course.next_free(looked);
+                // Otherwise, something before the step is still to be sent.
+                if next_seconds > course.pattern.structure.time_of(step) - SAME_TIME {
+                    let time = course.time_of(step);
+                    // The voices are told as late as hits are sent. Until then,
+                    // nothing is lost if it is called off.
+                    let wait = between(after(looked, self.lookahead), time);
+                    if wait.is_zero() {
+                        self.release_all(time);
+                        course.last.fill(None);
+                        pause = Some(Pause::Released(step));
+                    } else {
+                        self.idle(after(looked, wait), &mut upcoming)?;
+                    }
+                    continue;
+                }
+            }
             self.timeline.vouch(now());
 
             self.begin_bars(&mut upcoming, now());
             let time = after(course.start, seconds(next_seconds));
-            let mut wait = between(after(now(), self.lookahead), time);
+            let wait = between(after(now(), self.lookahead), time);
             if !wait.is_zero() {
-                if let Some((at, ..)) = upcoming.front() {
-                    wait = wait.min(between(now(), *at));
-                }
-                self.listen(after(now(), wait), None)?;
+                self.idle(after(now(), wait), &mut upcoming)?;
                 continue;
             }
 
@@ -778,39 +799,20 @@ impl Player<'_> {
         course.free = 0;
     }
 
-    /// Does what comes next for a pause, once everything before its step was
-    /// sent. Then waits for a moment.
-    fn hold(
-        &mut self,
-        course: &mut Course,
-        pause: &mut Pause,
-        upcoming: &mut Upcoming,
-    ) -> Result<(), Halt> {
-        let time = course.time_of(pause.step);
-        let now = now();
-        // They all come before the step.
-        self.begin_bars(upcoming, now);
-        let mut wait = match pause.stage {
-            // The voices are told as late as hits are sent. Until then, nothing
-            // is lost if it is called off.
-            Stage::Planned => between(after(now, self.lookahead), time),
-            Stage::Released => between(now, time),
-            Stage::Held => LOOKAHEAD,
-        };
-        if wait.is_zero() {
-            if pause.stage == Stage::Planned {
-                let voices: Vec<_> = self.voices.keys().copied().collect();
-                for voice in voices {
-                    self.cut(time, voice);
-                }
-                course.last.fill(None);
-                pause.stage = Stage::Released;
-            } else {
-                pause.stage = Stage::Held;
-                self.show_held(course, pause);
-            }
-            return Ok(());
+    /// Tells all voices to end at `time`.
+    fn release_all(&mut self, time: u64) {
+        let voices: Vec<_> = self.voices.keys().copied().collect();
+        for voice in voices {
+            self.cut(time, voice);
         }
+    }
+
+    /// Sends nothing until `until`, but prints the bars that start. Can return
+    /// before, as [`Player::listen`] does and after each bar.
+    fn idle(&mut self, until: u64, upcoming: &mut Upcoming) -> Result<(), Halt> {
+        let now = now();
+        self.begin_bars(upcoming, now);
+        let mut wait = between(now, until);
         if let Some((at, ..)) = upcoming.front() {
             wait = wait.min(between(now, *at));
         }
@@ -819,7 +821,7 @@ impl Player<'_> {
 
     /// Shows the step that comes next, which is the first one of the pattern
     /// that waits, if there is one.
-    fn show_held(&self, course: &Course, pause: &Pause) {
+    fn show_held(&self, course: &Course, step: u64) {
         let (bar, step) = match &course.next {
             Some(next) => {
                 let bar = Bar {
@@ -831,7 +833,7 @@ impl Player<'_> {
                 };
                 (bar, 0)
             }
-            None => course.bar_of(pause.step),
+            None => course.bar_of(step),
         };
         self.timeline.hold(bar, step);
     }
@@ -1008,10 +1010,7 @@ impl Player<'_> {
             }
             (sounds, is_batch) = (new, new_is_batch);
             time = after(now(), LOOKAHEAD);
-            let voices: Vec<_> = self.voices.keys().copied().collect();
-            for voice in voices {
-                self.cut(time, voice);
-            }
+            self.release_all(time);
         }
     }
 

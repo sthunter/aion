@@ -834,6 +834,85 @@ fn a_pause_before_the_first_bar_holds_that_bar() {
     assert_continues(&session.voices(), &pattern, &[10]);
 }
 
+/// A stall moves all that is still to come, and the pause does not wait for
+/// what was missed.
+#[test]
+fn a_pause_does_not_wait_for_what_a_stall_missed() {
+    // Steps of 125 ms, and a hit every second one.
+    let library = library(
+        "export default pattern({ bpm: 120 }, [sound('blip', { length: 0.02 }).play('x.')])",
+    );
+    let pattern = evaluated(&library);
+    // Whether it is asked for just before the stall or just after it.
+    for is_before in [true, false, true, false] {
+        let mut session = Session::start(&library, &request(Preview::Digitakt));
+        // Step 6 was sent, and step 8 is sent after 7.2 steps.
+        session.wait_for_step(0, 6.4);
+        if is_before {
+            session.transport().pause();
+        }
+        freeze(2500);
+        let woke = Instant::now();
+        session.transport().pause();
+        let (step, _) = session.wait_for_pause();
+        let took = woke.elapsed();
+        println!("{is_before}: step {step} after {took:?}");
+        // The next hit is moved to 100 ms from now. It may have been sent before
+        // anyone could ask.
+        assert!(took < Duration::from_millis(400), "{is_before}: {took:?}");
+        assert!((7..=9).contains(&step), "{is_before}: {step}");
+        let hits = (0..step).step_by(2).count();
+        assert_eq!(session.voices().len(), hits, "{is_before}");
+        // No hit was skipped and none is played twice.
+        session.resume(step);
+        session.wait_for_bar((2, 1));
+        session.finish(Reason::Interrupted);
+        let voices = session.voices();
+        assert!(voices.len() > 8);
+        for (index, voice) in voices.iter().enumerate() {
+            let engine = &pattern.events[index % pattern.events.len()].engine;
+            assert_eq!(voice.engine, **engine);
+            // After the pause, the grid is as it was.
+            if index > hits {
+                let step = apart(voices[index - 1].due, voice.due);
+                assert!((step - 0.25).abs() < 1e-6, "hit {index}: {step}");
+            }
+        }
+    }
+}
+
+/// Once the voices were told to end at a step, that is where it pauses.
+#[test]
+fn a_stall_does_not_move_a_pause_that_was_sent() {
+    // Steps of 125 ms.
+    let library = library("export default pattern({ bpm: 120 }, [sound('hold').play('x.')])");
+    let pattern = evaluated(&library);
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    // The hit on step 6 sounds, and nothing ends it yet.
+    session.wait_for_step(0, 6.3);
+    session.transport().pause();
+    let release = loop {
+        let voices = session.voices();
+        if let [release] = session.release_of(voices.last().unwrap())[..] {
+            break release;
+        }
+        sleep(1);
+    };
+    assert_eq!(session.voices().len(), 4);
+    freeze(1500);
+    let (step, bar) = session.wait_for_pause();
+    assert_eq!(step, 7);
+    assert!(apart(bar.time_of(7), release).abs() < 1e-6);
+    sleep(300);
+    assert_eq!(session.voices().len(), 4);
+    session.resume(7);
+    let lines = session.wait_for_bar((2, 1));
+    // It was not held up either, as there was nothing left to play.
+    assert_eq!(warnings(&lines), Vec::<String>::new());
+    session.finish(Reason::Interrupted);
+    assert_continues(&session.voices(), &pattern, &[7]);
+}
+
 #[test]
 fn stopping_wins_over_any_pause() {
     // Steps of a second.

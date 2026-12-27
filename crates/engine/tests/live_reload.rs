@@ -798,6 +798,52 @@ fn a_pattern_that_was_waiting_when_paused_starts_on_resume() {
     assert_continues(new, &evaluated(&library), &[]);
 }
 
+/// The bar line at which a new pattern takes over is sent late, when a pause was
+/// asked for already. The steps of the old pattern say nothing about the new one.
+#[test]
+fn a_pause_does_not_count_the_steps_of_the_pattern_before() {
+    // Bars of 2 seconds, and then shorter and longer ones.
+    let text = |steps: &str, bpm: u32| {
+        format!(
+            "export default pattern({{ bpm: {bpm} }}, [
+                sound('blip', {{ length: 0.02 }}).play('{steps}'),
+            ])"
+        )
+    };
+    for bpm in [140, 100, 140, 100] {
+        let library = library(&text("x...", 120));
+        let mut session = Session::start(&library, &request(Preview::Digitakt));
+        session.wait_for_bar((2, 1));
+        save(&library, "main.js", &text("x.x.", bpm));
+        assert_eq!(session.next_reload().change, Change::Structural);
+        // The bar line is sent after 15.2 steps, and heard after 16.
+        session.wait_for_step(1, 14.8);
+        // Too late for the player to look at it before.
+        session.transport().pause();
+        freeze(180);
+        let woke = Instant::now();
+        let (step, bar) = session.wait_for_pause();
+        let took = woke.elapsed();
+        println!(
+            "{bpm}: revision {}, step {step} after {took:?}",
+            bar.revision
+        );
+        assert!(took < Duration::from_millis(400), "{bpm}: {took:?}");
+        // Before the first step of the new one, or soon after it.
+        assert_eq!(bar.revision, 1);
+        assert!(step <= 3, "{bpm}: {step}");
+        let sent = session.voices().len();
+        // Eight of the old one, and those of the new one up to that step.
+        assert_eq!(sent, 8 + (0..step).step_by(2).count(), "{bpm}");
+        session.resume(step);
+        session.wait_for_bar((2, 1));
+        session.finish(Reason::Interrupted);
+        let voices = session.voices();
+        let pauses = if step == 0 { vec![] } else { vec![step] };
+        waits(&voices[8..], &evaluated(&library), &pauses);
+    }
+}
+
 /// Requests and saves in a hurry, in no particular order.
 #[test]
 fn no_save_is_lost_between_pauses() {

@@ -12,6 +12,7 @@ use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, Once};
@@ -126,6 +127,31 @@ pub fn evaluated(library: &TempDir) -> Pattern {
 
 pub fn sleep(milliseconds: u64) {
     std::thread::sleep(Duration::from_millis(milliseconds));
+}
+
+/// Stops this whole program for a while, as if the computer slept, but
+/// `scsynth` goes on. Everything that waited goes on at the same moment.
+pub fn freeze(milliseconds: u64) {
+    // From the C library, which the standard library already links.
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    const SIGSTOP: i32 = 17;
+    let pid = std::process::id();
+    let seconds = Duration::from_millis(milliseconds).as_secs_f64();
+    let mut waker = Command::new("/bin/sh")
+        .args(["-c", &format!("sleep {seconds}; kill -CONT {pid}")])
+        .spawn()
+        .unwrap();
+    let before = Instant::now();
+    // SAFETY: it has no conditions.
+    assert_eq!(unsafe { kill(pid as i32, SIGSTOP) }, 0);
+    // The signal can take a moment.
+    while before.elapsed() < Duration::from_millis(milliseconds / 2) {
+        std::hint::spin_loop();
+    }
+    // Nothing is waited for here, as this moment can matter to the test.
+    std::thread::spawn(move || waker.wait());
 }
 
 /// A message and when it was relayed, in OSC time.
@@ -525,11 +551,20 @@ pub fn count(bar: &Bar, step: u32) -> u64 {
     bars * u64::from(STEPS_PER_BAR) + u64::from(step)
 }
 
-/// Checks that voices are all the hits of a pattern from its start, in order and
-/// in time, but that before each of these steps, counted over all cycles, it
-/// stood still for a while. Returns how long, in seconds.
+/// Checks what [`waits`] does, and that `scsynth` had each voice in time.
 #[track_caller]
 pub fn assert_continues(voices: &[Voice], pattern: &Pattern, pauses: &[u64]) -> Vec<f64> {
+    for (index, voice) in voices.iter().enumerate() {
+        assert!(apart(voice.at, voice.due) > 0.04, "hit {index}: {voice:?}");
+    }
+    waits(voices, pattern, pauses)
+}
+
+/// Checks that voices are all the hits of a pattern from its start, in order and
+/// at their times, but that before each of these steps, counted over all cycles, it
+/// stood still for a while. Returns how long, in seconds.
+#[track_caller]
+pub fn waits(voices: &[Voice], pattern: &Pattern, pauses: &[u64]) -> Vec<f64> {
     let structure = &pattern.structure;
     let steps = u64::from(structure.steps());
     let mut waits = Vec::new();
@@ -559,8 +594,6 @@ pub fn assert_continues(voices: &[Voice], pattern: &Pattern, pauses: &[u64]) -> 
             waited = late;
         }
         assert!((late - waited).abs() < 1e-6, "hit {index}: {late}");
-        // In time for scsynth.
-        assert!(apart(voice.at, voice.due) > 0.04, "hit {index}: {voice:?}");
     }
     waits
 }
