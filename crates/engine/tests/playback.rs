@@ -512,3 +512,23 @@ fn a_file_that_cannot_play_is_refused_before_there_is_sound() {
     assert_eq!(error.code, "no_pattern");
     assert!(error.message.contains("--sound"), "{error}");
 }
+
+#[test]
+fn starter_pattern_plays_without_clipping() {
+    let library = tempfile::tempdir().unwrap();
+    aion_engine::init::init(library.path(), &SearchEnv::from_process()).unwrap();
+    setup_relay(&library);
+    fs::write(library.path().join("aion.json"), CONFIG).unwrap();
+    for preview in [Preview::Digitakt, Preview::Stereo] {
+        let request = Request {
+            file: Path::new("patterns/first.js"),
+            ..request(preview)
+        };
+        let mut session = Session::start(&library, &request);
+        let mut lines = session.wait_for_bar((3, 1));
+        lines.extend(session.finish(Reason::Interrupted));
+        for line in lines {
+            assert!(!matches!(line, Line::Clip { .. }), "{preview:?}: {line:?}");
+        }
+    }
+}

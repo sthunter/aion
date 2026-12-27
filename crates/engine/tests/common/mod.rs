@@ -79,6 +79,11 @@ pub fn library(js: &str) -> TempDir {
     write("engines/probe.scd", PROBE);
     write("main.js", js);
 
+    setup_relay(&dir);
+    dir
+}
+
+pub fn setup_relay(dir: &TempDir) {
     // Stand-ins that become the real programs. `scsynth` first waits for the
     // relay to take its port, and then listens on another one.
     let real = resolve(None, &SearchEnv::from_process()).expect("SuperCollider is installed");
@@ -109,7 +114,6 @@ exec "$real" -u "$given" "$@""#,
             scsynth = real.scsynth.display(),
         ),
     );
-    dir
 }
 
 /// A message and when it was relayed, in OSC time.
