@@ -5,6 +5,8 @@
 //! starts `aion`, and it sets `AION_SILENT=1`. MIDI only goes to a port that
 //! the test makes itself.
 
+mod common;
+
 use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
@@ -15,7 +17,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use coremidi::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -534,7 +535,7 @@ fn a_user_does_the_same_with_a_midi_track() {
     let library = Library::new();
     let name = format!("aion-e2e-{}", std::process::id());
     let (sender, received) = mpsc::channel();
-    let client = Client::new(&name).unwrap();
+    let client = common::client(&name);
     let port = client
         .virtual_destination(&name, move |packets| {
             for packet in packets.iter() {
