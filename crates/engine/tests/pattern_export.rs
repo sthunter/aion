@@ -644,3 +644,21 @@ fn midi_tracks_are_left_out_with_a_warning() {
         ["track 2 is a MIDI track (channel 3), so it is not in the export"]
     );
 }
+
+#[test]
+fn a_unicode_alias_keeps_the_earlier_pattern_export() {
+    let dir = pattern_library("export default pattern({ bpm: 480 }, [sound('noise').play('x')])");
+    let root = dir.path();
+    fs::rename(root.join("main.js"), root.join("ß.js")).unwrap();
+    fs::create_dir(root.join("exports")).unwrap();
+    let wav = root.join("exports/ss-pattern.wav");
+    fs::write(&wav, b"original").unwrap();
+    if !root.join("exports/ß-pattern.wav").exists() {
+        return;
+    }
+    let error =
+        export_pattern(root, &SearchEnv::from_process(), Path::new("ß.js"), ONCE).unwrap_err();
+    assert_eq!(error.code, "export_failed");
+    assert!(error.message.contains("exports/ss-pattern.wav exists"));
+    assert_eq!(fs::read(wav).unwrap(), b"original");
+}

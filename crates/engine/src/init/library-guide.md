@@ -40,9 +40,9 @@ Run these from the folder that holds `aion.json`.
    aion export patterns/first.js
    ```
 
-   A WAV is not written if `exports/` has one whose name differs only in upper
-   and lower case, as on most Macs they are one file. So to rename a sound from
-   `hit` to `Hit`, delete `hit.wav` first. This holds for patterns too.
+   Export refuses names that differ only in case or that the disk treats as
+   the same file, such as `ß.wav` and `ss.wav` on most Macs. To rename a sound
+   from `hit` to `Hit`, delete `hit.wav` first. This holds for patterns too.
 
 6. Read what it reports for each sound: the length, the peak and any warnings,
    such as a sound that never ends or one that cancels out in mono.
