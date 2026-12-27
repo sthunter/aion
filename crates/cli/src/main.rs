@@ -29,6 +29,7 @@ mod monitor;
 mod presentation;
 mod signals;
 
+use monitor::theme::Theme;
 use presentation::{Presentation, Terminal, Wanted};
 
 const AGENT_HELP: &str = "Programs and coding agents: start with `aion check --json`, which opens no \
@@ -377,6 +378,12 @@ fn run_playback(wanted: Wanted, request: &Request) -> ExitCode {
         Presentation::Json => true,
         Presentation::Plain | Presentation::Monitor { .. } => false,
     };
+    // Read once, so an edit counts from the next `aion play`. The monitor will
+    // draw with it.
+    let (_theme, theme_warning) = Theme::at_startup(presentation, |name| std::env::var_os(name));
+    if let Some(warning) = theme_warning {
+        let _ = writeln!(std::io::stderr(), "aion: {warning}");
+    }
     for warning in warnings {
         print_line(json, &Line::Warning(warning));
     }

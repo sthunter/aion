@@ -1,7 +1,7 @@
 //! The inline grid of a looping pattern, as lines of text.
 //!
-//! Nothing here reads the clock, the environment or the terminal, or writes to
-//! it: the same [`View`], [`Size`] and [`Style`] always give the same lines.
+//! Rendering reads no clock, environment or terminal, and writes to none: the
+//! same [`View`], [`Size`] and [`Style`] always give the same lines.
 //! Every line is narrower than the terminal, and text from files and devices
 //! cannot move the cursor.
 
@@ -14,6 +14,10 @@ use aion_engine::pattern::STEPS_PER_BAR;
 use aion_engine::play::Start;
 use unicode_width::UnicodeWidthChar;
 
+pub mod theme;
+
+use theme::{Palette, Role, Theme};
+
 /// Up to this width or height, all that is shown is one line.
 const COMPACT_WIDTH: usize = 32;
 const COMPACT_HEIGHT: usize = 6;
@@ -23,9 +27,6 @@ const GRID_WIDTH: usize = 19;
 
 /// The room for names of tracks, unless a longer one needs more.
 const NAME_WIDTH: usize = 5;
-
-/// Blue, then the terminal's own color again.
-const ACCENT: (&str, &str) = ("\x1b[34m", "\x1b[39m");
 
 /// The size of the terminal, in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,13 +40,13 @@ pub struct Size {
 pub struct Style {
     /// Whether to use symbols and text beyond ASCII.
     pub unicode: bool,
-    /// Whether to mark the current position in color too.
-    pub color: bool,
+    /// The colors to mark the position and states with, on top of the text.
+    pub palette: Palette,
 }
 
 impl Style {
-    /// Reads the locale and `NO_COLOR` through `var`.
-    pub fn from_env(var: impl Fn(&str) -> Option<OsString>) -> Self {
+    /// Reads the locale and what colors the terminal has through `var`.
+    pub fn from_env(theme: Theme, var: impl Fn(&str) -> Option<OsString>) -> Self {
         let set = |name| var(name).filter(|value| !value.is_empty());
         let locale = ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().find_map(set);
         let locale = locale.map(|value| value.to_string_lossy().to_ascii_lowercase());
@@ -57,7 +58,7 @@ impl Style {
         });
         Self {
             unicode,
-            color: set("NO_COLOR").is_none(),
+            palette: Palette::new(theme, var),
         }
     }
 }
@@ -153,7 +154,8 @@ pub fn frame(view: &View, size: Size, style: Style) -> Vec<String> {
         Some(at) => {
             let step = at.step.min(STEPS_PER_BAR - 1) as usize;
             let column = label_width + step + step / 4;
-            format!("{}{}", " ".repeat(column), text.accent("^"))
+            let caret = text.paint(Role::Playhead, "^");
+            format!("{}{caret}", " ".repeat(column))
         }
         None => String::new(),
     });
@@ -207,7 +209,7 @@ fn grid(view: &View, track: &InspectedTrack, text: &Text) -> String {
             _ => rest,
         };
         if view.at.is_some_and(|at| at.step as usize == step) {
-            grid.push_str(&text.accent(symbol));
+            grid.push_str(&text.paint(Role::Playhead, symbol));
         } else {
             grid.push_str(symbol);
         }
@@ -274,19 +276,22 @@ fn messages(view: &View, text: &Text) -> Vec<String> {
         messages.push(failure_line(view, failure, text));
     }
     if let Some(over_db) = view.clipping {
-        messages.push(text.cut(&format!("Clipping  {over_db:.1} dB too loud, lower amp")));
+        let line = text.cut(&format!("Clipping  {over_db:.1} dB too loud, lower amp"));
+        messages.push(text.mark(Role::Error, "Clipping", &line));
     }
     if view.pending {
         messages.push(text.cut("Reload pending  starts at the next bar"));
     }
     if view.reloaded {
-        messages.push(text.cut("Reloaded"));
+        let line = text.cut("Reloaded");
+        messages.push(text.mark(Role::Success, "Reloaded", &line));
     }
     messages
 }
 
 /// Where and why, and that playing goes on. A message that does not fit ends
-/// with the command that prints all of it.
+/// with the command that prints all of it. Only the place is in color, or the
+/// cause if there is no place.
 fn failure_line(view: &View, failure: &Diagnostic, text: &Text) -> String {
     let mut place = String::new();
     if let Some(file) = &failure.file {
@@ -298,29 +303,36 @@ fn failure_line(view: &View, failure: &Diagnostic, text: &Text) -> String {
     }
     let cause = text.clean(failure.message.lines().next().unwrap_or_default());
     let line = format!("{place}{cause}");
+    let marked = if place.is_empty() {
+        cause.clone()
+    } else {
+        place.trim_end().to_owned()
+    };
     let state = if view.paused { "Keeping" } else { "Playing" };
     let dot = if text.style.unicode { "·" } else { "-" };
     let whole = format!("{line}  {dot}  {state} last valid pattern");
     if width(&whole) <= text.width {
-        return whole;
+        return text.mark(Role::Error, &marked, &whole);
     }
     if width(&line) <= text.width && failure.message.lines().count() <= 1 {
-        return line;
+        return text.mark(Role::Error, &marked, &line);
     }
     let route = "  (aion check)";
     let room = text.width.saturating_sub(width(route));
     // A long path gives way, so that some of the cause and the line stay.
-    let line = if width(&place) > room / 2 {
+    let (line, marked) = if width(&place) > room / 2 {
         let number = failure
             .line
             .map_or(String::new(), |line| format!(":{line}"));
         let file = text.clean(failure.file.as_deref().unwrap_or_default());
         let file = text.cut_to(&file, (room / 2).saturating_sub(width(&number)));
-        format!("{file}{number}  {cause}")
+        let place = format!("{file}{number}");
+        (format!("{place}  {cause}"), place)
     } else {
-        line
+        (line, marked)
     };
-    text.cut(&format!("{}{route}", text.cut_to(&line, room)))
+    let line = text.cut(&format!("{}{route}", text.cut_to(&line, room)));
+    text.mark(Role::Error, &marked, &line)
 }
 
 /// Everything in one line: the transport, the bar and the step, and whatever
@@ -348,31 +360,49 @@ fn compact(view: &View, text: &Text) -> String {
     let mut line = String::new();
     for (position, failure, space) in &forms {
         let failure = if failed { failure } else { "" };
-        let essential = [state, muted, position, failure];
+        let essential = [
+            (state, None),
+            (muted, None),
+            (position, None),
+            (failure, Some(Role::Error)),
+        ];
         let optional = [
-            view.clipping.map(|_| "clipping".to_owned()),
-            view.pending.then(|| "reload pending".to_owned()),
-            view.reloaded.then(|| "reloaded".to_owned()),
-            Some(text.clean(view.file)),
+            view.clipping
+                .map(|_| ("clipping".to_owned(), Some(Role::Error))),
+            view.pending.then(|| ("reload pending".to_owned(), None)),
+            view.reloaded
+                .then(|| ("reloaded".to_owned(), Some(Role::Success))),
+            Some((text.clean(view.file), None)),
         ];
         let mut fields: Vec<_> = essential
-            .iter()
-            .filter(|field| !field.is_empty())
-            .map(|field| (*field).to_owned())
+            .into_iter()
+            .filter(|(field, _)| !field.is_empty())
+            .map(|(field, role)| (field.to_owned(), role))
             .collect();
-        line = fields.join(space);
+        // Fitted without colors, which take no room.
+        let join = |fields: &[(String, Option<Role>)]| {
+            let fields: Vec<_> = fields.iter().map(|(field, _)| field.as_str()).collect();
+            fields.join(space)
+        };
+        line = join(&fields);
         if width(&line) > text.width {
             continue;
         }
         for field in optional.into_iter().flatten() {
             fields.push(field);
-            let longer = fields.join(space);
-            if width(&longer) > text.width {
+            if width(&join(&fields)) > text.width {
+                fields.pop();
                 break;
             }
-            line = longer;
         }
-        return line;
+        let painted: Vec<_> = fields
+            .iter()
+            .map(|(field, role)| match role {
+                Some(role) => text.paint(*role, field),
+                None => field.clone(),
+            })
+            .collect();
+        return painted.join(space);
     }
     text.cut(&line)
 }
@@ -439,11 +469,16 @@ impl Text {
         self.cut_to(text, self.width)
     }
 
-    fn accent(&self, symbol: &str) -> String {
-        if self.style.color {
-            format!("{}{symbol}{}", ACCENT.0, ACCENT.1)
-        } else {
-            symbol.to_owned()
+    fn paint(&self, role: Role, text: &str) -> String {
+        self.style.palette.paint(role, text)
+    }
+
+    /// `line`, already cut to fit, with `label` at its start in the color of
+    /// `role`. All of it if the cut went through the label.
+    fn mark(&self, role: Role, label: &str, line: &str) -> String {
+        match line.strip_prefix(label) {
+            Some(rest) => format!("{}{rest}", self.paint(role, label)),
+            None => self.paint(role, line),
         }
     }
 }

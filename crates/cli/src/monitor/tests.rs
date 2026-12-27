@@ -1,16 +1,32 @@
+use std::sync::LazyLock;
+
 use aion_engine::check::{MidiSettings, SoundSettings};
 use aion_engine::pattern::Params;
 
 use super::*;
 
-const UNICODE: Style = Style {
-    unicode: true,
-    color: false,
-};
-const ASCII: Style = Style {
-    unicode: false,
-    color: false,
-};
+fn style(unicode: bool, vars: &[(&str, &str)]) -> Style {
+    let palette = Palette::new(Theme::default(), |name| {
+        let found = vars.iter().find(|(var, _)| *var == name);
+        found.map(|(_, value)| value.into())
+    });
+    Style { unicode, palette }
+}
+
+static UNICODE: LazyLock<Style> = LazyLock::new(|| style(true, &[("NO_COLOR", "1")]));
+static ASCII: LazyLock<Style> = LazyLock::new(|| style(false, &[("NO_COLOR", "1")]));
+
+/// The text without the color codes.
+fn uncolored(line: &str) -> String {
+    let mut parts = line.split('\x1b');
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (code, rest) = part.split_once('m').expect("a color code");
+        assert!(code.starts_with('['), "{line:?}");
+        plain.push_str(rest);
+    }
+    plain
+}
 const LARGE: Size = Size {
     width: 80,
     height: 24,
@@ -121,7 +137,7 @@ fn assert_frame(view: &View, size: Size, style: Style, expected: &str) {
 fn assert_fits(lines: &[String], size: Size) {
     assert!(lines.len() < size.height.max(2), "{size:?}: {lines:#?}");
     for line in lines {
-        let plain = line.replace(ACCENT.0, "").replace(ACCENT.1, "");
+        let plain = uncolored(line);
         assert!(!plain.chars().any(char::is_control), "{line:?}");
         let cells = unicode_width::UnicodeWidthStr::width(plain.as_str());
         assert!(cells < size.width.max(1), "{size:?}: {line:?}");
@@ -141,12 +157,12 @@ relay.js    126 BPM    swing 54%    bar 1/4    loop 3
 05 bass    ···· ···· ···■ ··■─
 06 MIDI 3  ■··· ···· ■··· ····
 Playing   Space pause    Ctrl-C stop";
-    assert_frame(&view(&groove), LARGE, UNICODE, expected);
+    assert_frame(&view(&groove), LARGE, *UNICODE, expected);
     let small = expected.replace(
         "relay.js    126 BPM    swing 54%    bar 1/4    loop 3",
         "relay.js  126 BPM  swing 54%  bar 1/4  loop 3",
     );
-    assert_frame(&view(&groove), SMALL, UNICODE, &small);
+    assert_frame(&view(&groove), SMALL, *UNICODE, &small);
 }
 
 #[test]
@@ -162,7 +178,7 @@ relay.js    126 BPM    swing 54%    bar 1/4    loop 3
 05 bass    .... .... ...x ..x-
 06 MIDI 3  x... .... x... ....
 Playing   Space pause    Ctrl-C stop";
-    assert_frame(&view(&groove), LARGE, ASCII, expected);
+    assert_frame(&view(&groove), LARGE, *ASCII, expected);
 }
 
 #[test]
@@ -175,15 +191,15 @@ fn paused_and_muted() {
     };
     let footer = "Paused    Muted    Space resume    Ctrl-C stop";
     for size in [LARGE, SMALL] {
-        assert_eq!(frame(&view, size, UNICODE).last().unwrap(), footer);
+        assert_eq!(frame(&view, size, *UNICODE).last().unwrap(), footer);
     }
-    assert_frame(&view, TINY, UNICODE, "Paused  muted  bar 1/4  step 9");
+    assert_frame(&view, TINY, *UNICODE, "Paused  muted  bar 1/4  step 9");
     let playing = View {
         paused: false,
         keys: false,
         ..view
     };
-    let lines = frame(&playing, LARGE, UNICODE);
+    let lines = frame(&playing, LARGE, *UNICODE);
     assert_eq!(lines.last().unwrap(), "Playing   Muted    Ctrl-C stop");
 }
 
@@ -205,8 +221,8 @@ relay.js  126 BPM  swing 54%  bar 1/4  loop 3
 06 MIDI 3  ■··· ···· ■··· ····
 Playing   Space pause    Ctrl-C stop
 Reload pending  starts at the next bar";
-    assert_frame(&view, SMALL, UNICODE, expected);
-    let large = frame(&view, LARGE, UNICODE);
+    assert_frame(&view, SMALL, *UNICODE, expected);
+    let large = frame(&view, LARGE, *UNICODE);
     assert_eq!(
         large.last().unwrap(),
         "Reload pending  starts at the next bar"
@@ -221,24 +237,24 @@ fn a_failed_save_and_the_recovery_from_it() {
         failure: Some(&failure),
         ..view(&groove)
     };
-    let large = frame(&failed, LARGE, UNICODE);
+    let large = frame(&failed, LARGE, *UNICODE);
     assert_fits(&large, LARGE);
     assert_eq!(
         large.last().unwrap(),
         "relay.js:18  Unknown step \"?\"  ·  Playing last valid pattern"
     );
-    let small = frame(&failed, SMALL, UNICODE);
+    let small = frame(&failed, SMALL, *UNICODE);
     assert_eq!(small.last().unwrap(), "relay.js:18  Unknown step \"?\"");
     // The grid goes on as it was.
-    assert_eq!(small[..9], frame(&view(&groove), SMALL, UNICODE));
-    assert_frame(&failed, TINY, UNICODE, "Playing bar 1 step 9 aion check");
+    assert_eq!(small[..9], frame(&view(&groove), SMALL, *UNICODE));
+    assert_frame(&failed, TINY, *UNICODE, "Playing bar 1 step 9 aion check");
 
     let recovered = View {
         reloaded: true,
         ..view(&groove)
     };
     for size in [LARGE, SMALL] {
-        let lines = frame(&recovered, size, UNICODE);
+        let lines = frame(&recovered, size, *UNICODE);
         assert_eq!(lines.last().unwrap(), "Reloaded");
         assert!(!lines.join("\n").contains("Unknown"));
     }
@@ -256,7 +272,7 @@ fn a_long_failure_keeps_the_line_and_a_way_to_all_of_it() {
         failure: Some(&long),
         ..view(&groove)
     };
-    let lines = frame(&view, SMALL, UNICODE);
+    let lines = frame(&view, SMALL, *UNICODE);
     assert_fits(&lines, SMALL);
     assert_eq!(
         lines.last().unwrap(),
@@ -276,7 +292,7 @@ fn muted_and_failed_still_fit_the_smallest_line() {
         failure: Some(&failure),
         ..view(&groove)
     };
-    assert_frame(&view, TINY, UNICODE, "Paused muted 1:9 aion check");
+    assert_frame(&view, TINY, *UNICODE, "Paused muted 1:9 aion check");
 }
 
 #[test]
@@ -287,14 +303,14 @@ fn clipping() {
         ..view(&groove)
     };
     for size in [LARGE, SMALL] {
-        let lines = frame(&view, size, UNICODE);
+        let lines = frame(&view, size, *UNICODE);
         assert_fits(&lines, size);
         assert_eq!(
             lines.last().unwrap(),
             "Clipping  1.2 dB too loud, lower amp"
         );
     }
-    assert_frame(&view, TINY, UNICODE, "Playing  bar 1/4  step 9");
+    assert_frame(&view, TINY, *UNICODE, "Playing  bar 1/4  step 9");
     let wide = Size {
         width: 60,
         height: 6,
@@ -302,7 +318,7 @@ fn clipping() {
     assert_frame(
         &view,
         wide,
-        UNICODE,
+        *UNICODE,
         "Playing  bar 1/4  step 9  clipping  relay.js",
     );
 }
@@ -319,7 +335,7 @@ fn a_short_track_repeats_from_the_start_of_the_cycle() {
             }),
             ..view(&pattern)
         };
-        frame(&view, LARGE, ASCII)[2..4].to_vec()
+        frame(&view, LARGE, *ASCII)[2..4].to_vec()
     };
     assert_eq!(
         bar(1),
@@ -338,7 +354,7 @@ fn a_tie_does_not_carry_over_into_a_repetition() {
     // the track before it either.
     let pattern = pattern(vec![synth("pad", "..x--")]);
     assert_eq!(
-        frame(&view(&pattern), LARGE, ASCII)[2],
+        frame(&view(&pattern), LARGE, *ASCII)[2],
         "01 pad    ..x- -..x --.. x--."
     );
 }
@@ -353,7 +369,7 @@ fn no_tracks_and_no_position_yet() {
     assert_frame(
         &view,
         SMALL,
-        UNICODE,
+        *UNICODE,
         "
 relay.js  126 BPM  swing 54%  bar 1/4  loop 1
 
@@ -378,7 +394,7 @@ fn shrinking_bounds_the_rows_and_growing_brings_them_back() {
     assert_frame(
         &view,
         short,
-        ASCII,
+        *ASCII,
         "
 relay.js  126 BPM  swing 54%  bar 1/4  loop 3
                     ^
@@ -387,23 +403,23 @@ relay.js  126 BPM  swing 54%  bar 1/4  loop 3
 Playing   Space pause    Ctrl-C stop
 relay.js:18  Unknown step \"?\"",
     );
-    let medium = frame(&view, SMALL, ASCII);
+    let medium = frame(&view, SMALL, *ASCII);
     assert_fits(&medium, SMALL);
     assert_eq!(medium[7], "+7 more tracks");
-    let large = frame(&view, LARGE, ASCII);
+    let large = frame(&view, LARGE, *ASCII);
     assert_eq!(large.len(), 17);
     assert!(!large.join("\n").contains("more track"));
 
-    let before = frame(&view, LARGE, ASCII);
+    let before = frame(&view, LARGE, *ASCII);
     for width in 0..=90 {
         for height in 0..=30 {
             let size = Size { width, height };
-            for style in [ASCII, UNICODE] {
+            for style in [*ASCII, *UNICODE] {
                 assert_fits(&frame(&view, size, style), size);
             }
         }
     }
-    assert_eq!(frame(&view, LARGE, ASCII), before);
+    assert_eq!(frame(&view, LARGE, *ASCII), before);
 }
 
 #[test]
@@ -422,10 +438,10 @@ fn long_and_wide_names_are_cut_between_cells() {
     for width in 1..=90 {
         for height in [1, 6, 12, 24] {
             let size = Size { width, height };
-            assert_fits(&frame(&view, size, UNICODE), size);
+            assert_fits(&frame(&view, size, *UNICODE), size);
         }
     }
-    let lines = frame(&view, SMALL, UNICODE);
+    let lines = frame(&view, SMALL, *UNICODE);
     assert!(lines[0].ends_with("…  bar 1/4"), "{}", lines[0]);
     // The grid stays in its columns whatever the names are made of. A wide
     // character that only half fits is left out whole.
@@ -448,16 +464,16 @@ fn untrusted_text_cannot_move_the_cursor() {
         ..view(&pattern)
     };
     for size in [LARGE, SMALL, TINY] {
-        let lines = frame(&view, size, UNICODE);
+        let lines = frame(&view, size, *UNICODE);
         assert_fits(&lines, size);
     }
-    assert!(frame(&view, LARGE, UNICODE)[0].starts_with("a?[2J????1Ab    126 BPM"));
+    assert!(frame(&view, LARGE, *UNICODE)[0].starts_with("a?[2J????1Ab    126 BPM"));
     let start = Start {
         device: Some(evil.to_owned()),
         midi: Some(evil.to_owned()),
         ..start()
     };
-    assert_fits(&startup(&start, LARGE, UNICODE), LARGE);
+    assert_fits(&startup(&start, LARGE, *UNICODE), LARGE);
     // Without Unicode, a name cannot take more cells than are counted.
     assert_eq!(
         startup(
@@ -466,7 +482,7 @@ fn untrusted_text_cannot_move_the_cursor() {
                 ..start
             },
             LARGE,
-            ASCII
+            *ASCII
         )[1],
         "MIDI   T?kt"
     );
@@ -487,7 +503,7 @@ fn start() -> Start {
 #[test]
 fn startup_names_where_audio_and_midi_go() {
     assert_eq!(
-        startup(&start(), LARGE, UNICODE),
+        startup(&start(), LARGE, *UNICODE),
         ["Audio  default output  digitakt (mono)"]
     );
     let routed = Start {
@@ -499,7 +515,7 @@ fn startup_names_where_audio_and_midi_go() {
     };
     for size in [LARGE, SMALL] {
         assert_eq!(
-            startup(&routed, size, UNICODE),
+            startup(&routed, size, *UNICODE),
             [
                 "Audio, muted  Scarlett 2i2  stereo",
                 "MIDI   Elektron Digitakt"
@@ -509,24 +525,18 @@ fn startup_names_where_audio_and_midi_go() {
 }
 
 #[test]
-fn color_marks_only_the_position_and_no_color_leaves_none() {
-    let style = |vars: &[(&str, &str)]| {
-        Style::from_env(|name| {
+fn the_locale_picks_the_symbols_and_no_color_leaves_none() {
+    let from_env = |vars: &[(&str, &str)]| {
+        Style::from_env(Theme::default(), |name| {
             let found = vars.iter().find(|(var, _)| *var == name);
             found.map(|(_, value)| value.into())
         })
     };
-    let color = style(&[("LANG", "en_GB.UTF-8")]);
-    let monochrome = style(&[("LANG", "en_GB.UTF-8"), ("NO_COLOR", "1")]);
-    let empty = style(&[("LANG", "en_GB.UTF-8"), ("NO_COLOR", "")]);
-    assert_eq!(
-        color,
-        Style {
-            unicode: true,
-            color: true
-        }
-    );
-    assert_eq!(monochrome, UNICODE);
+    let color = from_env(&[("LANG", "en_GB.UTF-8")]);
+    assert_eq!(color, style(true, &[]));
+    let monochrome = from_env(&[("LANG", "en_GB.UTF-8"), ("NO_COLOR", "1")]);
+    assert_eq!(monochrome, *UNICODE);
+    let empty = from_env(&[("LANG", "en_GB.UTF-8"), ("NO_COLOR", "")]);
     assert_eq!(empty, color);
     for vars in [
         &[][..],
@@ -534,30 +544,103 @@ fn color_marks_only_the_position_and_no_color_leaves_none() {
         &[("LANG", "ja_JP.UTF-8")],
         &[("LC_ALL", "POSIX"), ("LANG", "en_GB.UTF-8")],
     ] {
-        assert!(!style(vars).unicode, "{vars:?}");
+        assert!(!from_env(vars).unicode, "{vars:?}");
     }
+}
 
+#[test]
+fn colors_go_by_role_and_the_words_stay_without_them() {
     let groove = groove();
     let failure = failure();
     let view = View {
         muted: true,
         pending: true,
+        reloaded: true,
         clipping: Some(2.0),
         failure: Some(&failure),
         ..view(&groove)
     };
-    let plain = frame(&view, LARGE, monochrome).join("\n");
-    assert!(!plain.contains('\x1b'));
-    let colored = frame(&view, LARGE, color);
-    assert_fits(&colored, LARGE);
-    // The caret and the column of each of the six tracks.
-    let colored = colored.join("\n");
-    assert_eq!(colored.matches(ACCENT.0).count(), 7);
-    assert_eq!(colored.replace(ACCENT.0, "").replace(ACCENT.1, ""), plain);
-    // Braille is for the audio strip.
-    assert!(
-        !plain
-            .chars()
-            .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+    let color = style(true, &[]);
+    let paint = |role, text| color.palette.paint(role, text);
+    // How many of the six tracks fit above the four messages.
+    for (size, rows) in [(LARGE, 6), (SMALL, 3)] {
+        let plain = frame(&view, size, *UNICODE).join("\n");
+        assert!(!plain.contains('\x1b'));
+        let lines = frame(&view, size, color);
+        assert_fits(&lines, size);
+        let colored = lines.join("\n");
+        assert_eq!(uncolored(&colored), plain);
+        // The caret and the column of each track.
+        let caret = paint(Role::Playhead, "^");
+        assert!(lines[1].ends_with(&caret), "{:?}", lines[1]);
+        let playhead = caret.split('^').next().unwrap();
+        assert_eq!(colored.matches(playhead).count(), 1 + rows);
+        // Only the label of a message, never the header or the state.
+        for (role, label) in [
+            (Role::Error, "relay.js:18"),
+            (Role::Error, "Clipping"),
+            (Role::Success, "Reloaded"),
+        ] {
+            let label = paint(role, label);
+            assert!(lines.iter().any(|l| l.starts_with(&label)), "{colored:?}");
+        }
+        assert_eq!(
+            colored.matches('\x1b').count(),
+            2 * (1 + rows + 3),
+            "{colored:?}"
+        );
+        // Braille is for the audio strip.
+        let braille = |c| ('\u{2800}'..='\u{28ff}').contains(&c);
+        assert!(!plain.contains(braille));
+    }
+
+    let compact = frame(&view, TINY, color);
+    assert_eq!(
+        uncolored(&compact[0]),
+        frame(&view, TINY, *UNICODE)[0],
+        "{compact:?}"
     );
+    assert!(compact[0].contains(&paint(Role::Error, "aion check")));
+    let wide = Size {
+        width: 100,
+        height: 6,
+    };
+    let compact = &frame(&view, wide, color)[0];
+    for (role, field) in [
+        (Role::Error, "error: aion check"),
+        (Role::Error, "clipping"),
+        (Role::Success, "reloaded"),
+    ] {
+        assert!(compact.contains(&paint(role, field)), "{compact:?}");
+    }
+    assert_eq!(compact.matches('\x1b').count(), 6, "{compact:?}");
+}
+
+#[test]
+fn a_failure_is_colored_however_it_is_cut() {
+    let groove = groove();
+    let color = style(true, &[]);
+    let failures = [
+        failure(),
+        Diagnostic::error("No MIDI port"),
+        Diagnostic::error("a long cause ".repeat(20)),
+        Diagnostic::error("cause")
+            .in_file("long/".repeat(30))
+            .at_line(3),
+    ];
+    for failure in &failures {
+        let view = View {
+            failure: Some(failure),
+            ..view(&groove)
+        };
+        for width in 33..=90 {
+            let size = Size { width, height: 24 };
+            let lines = frame(&view, size, color);
+            assert_fits(&lines, size);
+            let last = lines.last().unwrap();
+            assert!(last.starts_with("\x1b["), "{last:?}");
+            let plain = frame(&view, size, *UNICODE);
+            assert_eq!(uncolored(last), *plain.last().unwrap());
+        }
+    }
 }
