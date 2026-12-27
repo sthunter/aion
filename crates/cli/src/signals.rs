@@ -101,6 +101,9 @@ mod tests {
     /// the program can say what is wrong.
     const SILENCE: Duration = Duration::from_secs(60);
 
+    /// How long to keep asking CoreMIDI for a client that it refuses.
+    const REFUSED: Duration = Duration::from_secs(10);
+
     /// Not a test of its own: the next one runs it as a program, as signals reach
     /// a whole process. It pauses a pattern and says so.
     #[test]
@@ -205,6 +208,21 @@ mod tests {
         }
     }
 
+    /// A client of CoreMIDI, which can refuse one for a while.
+    fn client(name: &str) -> Client {
+        let deadline = Instant::now() + REFUSED;
+        loop {
+            match Client::new(name) {
+                Ok(client) => return client,
+                Err(status) => assert!(
+                    Instant::now() < deadline,
+                    "CoreMIDI still refused a client after {REFUSED:?}: error {status}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// With an offset, the stop of a pause is still to be sent for a while after
     /// the pattern has paused, and the second signal must not get in its way.
     #[test]
@@ -228,7 +246,7 @@ mod tests {
         );
         let name = format!("aion-cli-paused-{}", std::process::id());
         let (sender, received) = mpsc::channel();
-        let client = Client::new(&name).unwrap();
+        let client = client(&name);
         let _port = client
             .virtual_destination(&name, move |packets| {
                 for packet in packets.iter() {
