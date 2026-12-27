@@ -72,7 +72,7 @@ extern "C" fn on_signal(number: i32) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -93,6 +93,13 @@ mod tests {
     const PORT_VAR: &str = "AION_TEST_PORT";
 
     const OFFSET: Duration = Duration::from_millis(200);
+
+    /// How long the program waits for playback to get anywhere.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// How long the test waits for a line of the program. It is longer, so that
+    /// the program can say what is wrong.
+    const SILENCE: Duration = Duration::from_secs(60);
 
     /// Not a test of its own: the next one runs it as a program, as signals reach
     /// a whole process. It pauses a pattern and says so.
@@ -116,29 +123,85 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         stop_on_signal(&stop);
         let (timeline, transport) = (playback.timeline(), playback.transport().unwrap());
-        let (sender, _lines) = mpsc::channel();
+        let (sender, lines) = mpsc::channel();
         let player = std::thread::spawn(move || playback.run(stop, &sender));
-        while timeline.look(osc::now()).heard.is_none() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let wait_for = |what: &str, has_come: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + PATIENCE;
+            while !has_come() {
+                let problem = if player.is_finished() {
+                    "playback ended"
+                } else if Instant::now() > deadline {
+                    "nothing happened"
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                let lines: Vec<_> = lines.try_iter().collect();
+                panic!("{problem} before {what}: {lines:#?}");
+            }
+        };
+        wait_for("the first bar", &|| {
+            timeline.look(osc::now()).heard.is_some()
+        });
         // The first note sounds now, or does so soon.
         transport.pause();
-        while timeline.look(osc::now()).phase != Phase::Paused {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        wait_for("the pause", &|| {
+            timeline.look(osc::now()).phase == Phase::Paused
+        });
         // Past what the test runner holds back.
         writeln!(std::io::stdout(), "\npaused").unwrap();
         assert_eq!(player.join().unwrap(), Reason::Interrupted);
         writeln!(std::io::stdout(), "\nended").unwrap();
     }
 
-    struct Program(Child);
+    struct Program {
+        child: Child,
+        /// Of both its outputs, which end once it is gone.
+        lines: mpsc::Receiver<String>,
+    }
+
+    impl Program {
+        fn spawn(command: &mut Command) -> Self {
+            let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = command.spawn().unwrap();
+            let (sender, lines) = mpsc::channel();
+            let outputs: [Box<dyn Read + Send>; 2] = [
+                Box::new(child.stdout.take().unwrap()),
+                Box::new(child.stderr.take().unwrap()),
+            ];
+            for output in outputs {
+                let sender = sender.clone();
+                std::thread::spawn(move || {
+                    for line in BufReader::new(output).lines().map_while(Result::ok) {
+                        let _ = sender.send(line);
+                    }
+                });
+            }
+            Self { child, lines }
+        }
+
+        /// Waits until it prints this line. Fails with all that it printed instead
+        /// if it ends, or takes too long.
+        #[track_caller]
+        fn wait_for(&self, wanted: &str) {
+            let deadline = Instant::now() + SILENCE;
+            let mut printed = String::new();
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match self.lines.recv_timeout(left) {
+                    Ok(line) if line == wanted => return,
+                    Ok(line) => printed += &(line + "\n"),
+                    Err(e) => panic!("the program did not print {wanted:?} ({e}):\n{printed}"),
+                }
+            }
+        }
+    }
 
     impl Drop for Program {
         fn drop(&mut self) {
             // After a failed test. This ends its scsynth too.
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 
@@ -176,7 +239,8 @@ mod tests {
 
         // While the stop is still to come, and long after it.
         for wait in [Duration::ZERO, 3 * OFFSET] {
-            let mut child = Command::new(std::env::current_exe().unwrap())
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
                 .args(["--exact", "signals::tests::pauses_until_a_signal"])
                 .args(["--ignored", "--nocapture"])
                 .env(LIBRARY_VAR, library.path())
@@ -184,17 +248,13 @@ mod tests {
                 .env(SILENT_VAR, "1")
                 .env("XDG_CONFIG_HOME", library.path().join("config"))
                 .stdin(Stdio::null())
-                .stdout(Stdio::piped())
                 // As a shell does it, so that Ctrl-C reaches only this program.
-                .process_group(0)
-                .spawn()
-                .unwrap();
-            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-            let mut program = Program(child);
-            assert!(lines.any(|line| line.unwrap() == "paused"));
+                .process_group(0);
+            let mut program = Program::spawn(&mut command);
+            program.wait_for("paused");
             std::thread::sleep(wait);
             let interrupt = || {
-                let group = format!("-{}", program.0.id());
+                let group = format!("-{}", program.child.id());
                 let mut kill = Command::new("/bin/kill");
                 assert!(
                     kill.args(["-INT", "--", &group])
@@ -207,10 +267,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(80));
             interrupt();
             // In order, and not by the second signal.
-            assert!(lines.any(|line| line.unwrap() == "ended"), "{wait:?}");
+            program.wait_for("ended");
             let deadline = Instant::now() + Duration::from_secs(10);
             let status = loop {
-                if let Some(status) = program.0.try_wait().unwrap() {
+                if let Some(status) = program.child.try_wait().unwrap() {
                     break status;
                 }
                 assert!(Instant::now() < deadline);
