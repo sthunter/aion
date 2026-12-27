@@ -56,7 +56,9 @@ needs no library.
 | `aion play <file.js>` | Loop the pattern until Ctrl-C; `--sound <name>`, `--once`, `--preview stereo`, `--device <name>`, `--midi <name>` |
 | `aion analyze <file.wav>` | Measure a WAV: levels, loudness, brightness, onsets and more |
 
-Only `play` uses the audio device, and the others work while it runs. Set
+Only `play` uses the audio device, and the others work while it runs.
+Playback follows the sample rate of the selected output (including a 44.1 kHz
+AirPlay output). Sound and pattern exports always use 48 kHz. Set
 `AION_SILENT=1` to play without being heard.
 
 ## For programs
