@@ -145,25 +145,24 @@ fn a_file_is_refused() {
     assert_eq!(contents(dir.path()), before);
 }
 
-/// The fenced blocks of the guide that are marked as `language`.
-fn blocks<'a>(guide: &'a str, language: &str) -> Vec<&'a str> {
-    let opening = format!("```{language}");
+/// Every fenced block of the guide, as its language and what is in it.
+#[track_caller]
+fn blocks(guide: &str) -> Vec<(&str, &str)> {
     let mut found = Vec::new();
     let mut lines = guide.split_inclusive('\n');
     let mut offset = 0;
     while let Some(line) = lines.next() {
         offset += line.len();
-        if line.trim() != opening {
+        let Some(language) = line.trim().strip_prefix("```") else {
             continue;
-        }
+        };
         let start = offset;
-        for line in lines.by_ref() {
+        let end = lines.by_ref().find_map(|line| {
             offset += line.len();
-            if line.trim() == "```" {
-                found.push(&guide[start..offset - line.len()]);
-                break;
-            }
-        }
+            (line.trim() == "```").then(|| offset - line.len())
+        });
+        let end = end.expect("every block of the guide is closed");
+        found.push((language, &guide[start..end]));
     }
     found
 }
@@ -199,17 +198,33 @@ fn everything_the_guide_shows_works() {
     let (_dir, root) = library();
     let guide = fs::read_to_string(root.join("AGENTS.md")).unwrap();
 
-    let examples = blocks(&guide, "supercollider");
+    // Each block is tried below, according to its language. One that is new to
+    // this test must not go by untried.
+    let all = blocks(&guide);
+    for (language, block) in &all {
+        match *language {
+            "js" | "sh" | "supercollider" | "text" => {}
+            // The list of the library's files is the only thing not to try.
+            "" => assert!(block.starts_with("aion.json "), "{block}"),
+            _ => panic!("untried {language} block: {block}"),
+        }
+    }
+    let of = |wanted: &str| -> Vec<&str> {
+        let matching = all.iter().filter(|(language, _)| *language == wanted);
+        matching.map(|(_, block)| *block).collect()
+    };
+
+    let examples = of("supercollider");
     assert_eq!(examples.len(), 1);
     fs::write(root.join("engines/tom.scd"), examples[0]).unwrap();
-    let scripts = blocks(&guide, "js");
-    assert_eq!(scripts.len(), 5);
+    let scripts = of("js");
+    assert!(!scripts.is_empty());
     for (index, script) in scripts.iter().enumerate() {
         fs::write(root.join(format!("patterns/guide{index}.js")), script).unwrap();
     }
     assert_checks(&root, &["bass", "hat", "kick", "snare", "tom"]);
 
-    let commands: Vec<_> = blocks(&guide, "sh")
+    let commands: Vec<_> = of("sh")
         .iter()
         .flat_map(|block| block.lines())
         .map(str::trim)
@@ -222,6 +237,21 @@ fn everything_the_guide_shows_works() {
             continue;
         }
         let output = aion(&root, &args[1..]);
+        assert!(output.status.success(), "{command}: {output:?}");
+    }
+    // These set the variable themselves, and are said to end by themselves.
+    for command in of("text").iter().flat_map(|block| block.lines()) {
+        let args = command.strip_prefix("AION_SILENT=1 aion ").expect(command);
+        let args: Vec<_> = args.split_whitespace().collect();
+        // Without it the command would not end.
+        assert!(args.contains(&"--once"), "{command}");
+        let output = Command::new(env!("CARGO_BIN_EXE_aion"))
+            .args(args)
+            .env("AION_SILENT", "1")
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{command}: {output:?}");
     }
     // Commands named in the text are among those.
