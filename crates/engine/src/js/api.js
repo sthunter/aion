@@ -140,7 +140,7 @@
       if (character === "x") steps.push([]);
       else if (character === ".") steps.push(null);
       else if (hits?.has(character)) steps.push(hits.get(character));
-      else if (character.trim() !== "") {
+      else if (character !== "|" && character.trim() !== "") {
         throw new SyntaxError(
           `play(): unknown step character ${show(character)} at position ${index + 1}; ` +
             (hits ? "add it to the symbol dictionary" : 'use "x" for a hit and "." for a rest'),

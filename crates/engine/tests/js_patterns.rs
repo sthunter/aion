@@ -960,3 +960,35 @@ fn symbol_errors_identify_bad_keys_and_overrides() {
         "requires a sound and a step string",
     );
 }
+
+#[test]
+fn visual_bars_preserve_swung_events_and_seven_step_repetition() {
+    let play = |bass: &str, hat: &str| {
+        eval_pattern(&format!(
+            r#"export default pattern({{ bpm: 120, bars: 4, swing: 60 }}, [
+  sound("bass").play(`{bass}`, {{ f: {{ note: "F1" }} }}),
+  sound("hat").play(`{hat}`),
+])"#
+        ))
+    };
+    let compact = play(&".f..............".repeat(4), "x......");
+    let formatted = play(&"\n  | .f.. .... .... .... |".repeat(4), "x..\t| ....");
+    assert_eq!(formatted.events, compact.events);
+    let hats: Vec<_> = formatted
+        .events
+        .iter()
+        .filter(|e| e.track == 1)
+        .map(|e| e.step)
+        .collect();
+    assert_eq!(hats, (0..64).step_by(7).collect::<Vec<_>>());
+}
+
+#[test]
+fn multiline_tracks_report_empty_steps_and_bad_characters() {
+    assert_problem("sound('hat').play(` |\n || `)", 1, "there are no steps");
+    assert_problem(
+        "sound('hat').play(`x... |\n ?`)",
+        1,
+        r#"unknown step character "?" at position 9"#,
+    );
+}
