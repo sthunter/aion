@@ -275,7 +275,7 @@ SynthDef(\tom, { |out = 0, amp = 0.7, seed = 0, voice = 0, gate = 1,
   - `seed`: a whole number, default 0. Another seed gives other noise.
   - `vary`: `true` changes the noise on each pattern cycle. Default `false`.
 - `sound(...).play(steps)` makes a track. Steps are 16th notes. `steps` is a
-  string of `x` (hit) and `.` (rest), where spaces are ignored, or an array
+  string of `x` (hit) and `.` (rest), ignoring whitespace and `|`, or an array
   holding `null` for a rest and an object of params for a hit. A track shorter
   than the pattern repeats.
 - For a sound, `play(string, symbols)` maps each character in the dictionary
@@ -305,6 +305,22 @@ The four steps repeat across the bar.
 const bass = sound("bass")
 export default pattern({ bpm: 120 }, [
   bass.play(".fF.", { f: { note: "F1" }, F: { note: "F2", cutoff: 470 } }),
+])
+```
+
+Use a template literal to put each bar on its own line. The `|` marks are
+only for reading. Set `bars` explicitly. The hat repeats every seven steps,
+so its first three hits fall on steps 1, 8 and 15, then step 6 of bar two.
+
+```js
+export default pattern({ bpm: 120, bars: 4, swing: 60 }, [
+  sound("kick").play(`
+    | x... x... x... x... |
+    | x... x... x... x..x |
+    | x... x... x... x... |
+    | x... x... x..x x... |
+  `),
+  sound("hat").play("x......"),
 ])
 ```
 
