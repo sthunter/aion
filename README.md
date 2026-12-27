@@ -61,6 +61,44 @@ Playback follows the sample rate of the selected output (including a 44.1 kHz
 AirPlay output). Sound and pattern exports always use 48 kHz. Set
 `AION_SILENT=1` to play without being heard.
 
+### Colors
+
+The interactive player has one palette for all your libraries. To change it,
+make `theme.json` in `$XDG_CONFIG_HOME/aion/` if that variable holds an absolute
+path, otherwise in `~/.config/aion/`. Aion never makes it. This is the built-in
+palette:
+
+```json
+{
+  "playhead": "#76B8FF",
+  "visualizer": "#C0B5FF",
+  "error": "#FF91C9",
+  "success": "#60E5B9"
+}
+```
+
+| Role | What it colors |
+| --- | --- |
+| `playhead` | The caret and the current step of each track |
+| `visualizer` | The history of audio levels |
+| `error` | Failures and clipping |
+| `success` | A save that was loaded |
+
+Give only the roles you want to change, each as `#RRGGBB`. The file is read
+when `aion play` starts, so start it again after an edit. To go back to the
+built-in colors, delete the file, or one line of it for one role. If it cannot
+be read, or holds anything else, you get one warning and the built-in colors,
+and it plays on.
+
+A terminal with true color (`COLORTERM=truecolor` or `24bit`) shows these exact
+colors, and others show the closest of their 256 or 16. Ordinary text and the
+background stay those of your terminal. `NO_COLOR` turns the colors off, and
+what they mark is still shown in text. `--plain`, `--json` and pipes never read
+the file.
+
+There is no interactive monitor yet, so no color shows so far. In a terminal the
+file is already read, and a mistake in it reported.
+
 ## For programs
 
 Every command takes `--json`. All but `play` print one line:

@@ -6,7 +6,7 @@
 //! tracks, which has no voices to hear, is also played with `AION_SILENT=0`.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Lines, Read, Seek};
+use std::io::{BufRead, BufReader, Lines, Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
@@ -73,6 +73,8 @@ fn command(library: &TempDir, args: &[&str]) -> Command {
         .args(args)
         .current_dir(library.path())
         .env("AION_SILENT", "1")
+        // Never the theme of whoever runs the tests.
+        .env("XDG_CONFIG_HOME", library.path().join("config"))
         .env("TMPDIR", library.path().join("temporary"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -474,6 +476,77 @@ fn line_logs_and_json_read_no_input_and_write_no_control_codes() {
         assert!(!output.contains(is_control), "{output:?}");
         assert_eq!(input.stream_position().unwrap(), 0, "{flags:?}");
         assert_clean(&library, run + 1);
+    }
+}
+
+/// `aion play` in a terminal of its own, which `script` makes. Returns all
+/// that it showed, after Ctrl-C.
+fn in_a_terminal(library: &TempDir, config: &std::path::Path, flags: &[&str]) -> String {
+    let mut command = Command::new("/usr/bin/script");
+    command
+        .args(["-q", "/dev/null", env!("CARGO_BIN_EXE_aion")])
+        .args(["play", "main.js"])
+        .args(flags)
+        .current_dir(library.path())
+        .env("AION_SILENT", "1")
+        .env("TERM", "xterm-256color")
+        .env("XDG_CONFIG_HOME", config)
+        .env("TMPDIR", library.path().join("temporary"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut aion = Playing::spawn(&mut command);
+    let mut output = String::new();
+    while !output.contains("cycle 1, bar 2") && !output.contains(r#""bar":2"#) {
+        output += &(aion.line().expect(&output) + "\n");
+    }
+    // Ctrl-C, typed into that terminal.
+    let input = aion.child.stdin.as_mut().unwrap();
+    input.write_all(b"\x03").unwrap();
+    while let Some(line) = aion.line() {
+        output += &(line + "\n");
+    }
+    assert!(aion.wait().success(), "{output}");
+    output
+}
+
+#[test]
+fn only_an_interactive_start_reads_the_theme_that_all_libraries_share() {
+    let config = tempfile::tempdir().unwrap();
+    let theme = config.path().join("aion/theme.json");
+    fs::create_dir(theme.parent().unwrap()).unwrap();
+    let libraries = [library(PATTERN), library(PATTERN)];
+    let warnings = |output: &str| output.matches("aion: theme ").count();
+
+    fs::write(&theme, r#"{"accent": "red"}"#).unwrap();
+    for library in &libraries {
+        let output = in_a_terminal(library, config.path(), &[]);
+        assert_eq!(warnings(&output), 1, "{output}");
+        assert!(output.contains(r#"unknown role "accent""#), "{output}");
+        // And it plays on.
+        assert!(output.contains("stopped"), "{output}");
+    }
+    let [library, _] = &libraries;
+    for flag in ["--plain", "--json"] {
+        let output = in_a_terminal(library, config.path(), &[flag]);
+        assert_eq!(warnings(&output), 0, "{flag}: {output}");
+    }
+    // Pipes, with the same broken file.
+    let mut command = command(library, &["play", "main.js", "--sound", "low"]);
+    command
+        .env("TERM", "xterm-256color")
+        .env("XDG_CONFIG_HOME", config.path());
+    let mut aion = Playing::spawn(&mut command);
+    while !aion.line().unwrap().starts_with("low: ") {}
+    aion.signal("INT");
+    assert_eq!(aion.wait().code(), Some(0));
+    assert_eq!(aion.errors(), "");
+
+    // The next start sees the mended file.
+    fs::write(&theme, r##"{"error": "#ff0000"}"##).unwrap();
+    for library in &libraries {
+        let output = in_a_terminal(library, config.path(), &[]);
+        assert_eq!(warnings(&output), 0, "{output}");
     }
 }
 
