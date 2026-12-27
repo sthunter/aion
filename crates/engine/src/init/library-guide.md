@@ -15,7 +15,8 @@ exports/           exported WAVs (ignored by Git)
 
 ## The loop
 
-Run these from the folder that holds `aion.json`.
+Run these from the folder that holds `aion.json`. Start with `aion check --json`,
+which opens no audio device.
 
 1. Edit an engine or a `.js` file.
 2. Check it. This compiles the engines that changed and compares every sound
@@ -147,6 +148,25 @@ each for at most 10 seconds after its release, or after its start if it has no
 Only play something when the user asks for it, as it makes sound and does not
 end by itself, except with `--once`. If it reports clipping, lower `amp`. It
 warns if an engine keeps sounding after its `gate` goes to 0.
+
+The play command prints an ordinary line log when its output is redirected, with
+`--once`, for a batch, when `TERM` is unset, `dumb` or `unknown`, or when stdin
+and stdout are not both a terminal that runs it in the foreground. `--plain`
+asks for the line log in a terminal too. There is no interactive monitor yet, so
+without `--json` it currently always prints the line log. A line log and the JSON
+lines read no input and have no terminal control codes.
+
+To audition one sound without hearing it, and end by itself:
+
+```text
+AION_SILENT=1 aion play patterns/first.js --sound kick --once --json
+```
+
+A pattern loop, and a sound without `--once`, need an explicit stop: Ctrl-C or
+`SIGTERM`. `AION_SILENT` only mutes the audio. The audio device is still opened,
+and MIDI notes, clock, start and stop are still sent. To check a pattern without
+any device, use `aion check`, or export it offline with `--pattern`. `--json` is no
+permission to trigger external hardware: do that only when the user asks.
 
 Add `--json` to read the result as a program. It prints one line:
 

@@ -23,11 +23,37 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
+mod presentation;
 mod signals;
+
+use presentation::{Presentation, Terminal, Wanted};
+
+const AGENT_HELP: &str = "Programs and coding agents: start with `aion check --json`, which opens no \
+audio device. `aion play --help` says how to play safely.";
+
+const PLAY_HELP: &str = "\
+Output:
+  --json prints one JSON object per line, and comes before all else. --plain
+  asks for an ordinary line log, in a terminal too. You get one as well with
+  --once or a batch, when TERM is unset, `dumb` or `unknown`, and unless stdin
+  and stdout are both a terminal that runs aion in the foreground. A line log
+  reads no input and has no terminal control codes. Ctrl-C stops playing.
+  There is no interactive monitor yet, so without --json you get a line log.
+
+For programs and coding agents:
+  Start with `aion check --json`. To hear nothing and audition one sound, which
+  ends by itself:
+    AION_SILENT=1 aion play patterns/first.js --sound kick --once --json
+  A pattern loop, and a sound without --once, play until they are stopped.
+
+  AION_SILENT only mutes the audio. The audio device is still opened, and MIDI
+  notes, clock and start and stop are still sent. To check a pattern without
+  any device, use `aion check` or `aion export <file.js> --pattern`. --json is
+  no permission to trigger external hardware.";
 
 /// Make Digitakt samples and patterns from JavaScript, with SuperCollider.
 #[derive(Parser)]
-#[command(name = "aion", version)]
+#[command(name = "aion", version, after_help = AGENT_HELP)]
 struct Cli {
     /// Print results and errors as JSON.
     #[arg(long, global = true)]
@@ -66,6 +92,7 @@ enum Command {
     },
     /// Loop the pattern of a .js file through the speakers until Ctrl-C, and
     /// change it when a file is saved.
+    #[command(after_help = PLAY_HELP)]
     Play {
         /// The .js file, from the library root.
         file: PathBuf,
@@ -76,6 +103,9 @@ enum Command {
         /// End after playing the sound or batch once.
         #[arg(long, requires = "sound")]
         once: bool,
+        /// Print an ordinary line log, in a terminal too.
+        #[arg(long)]
+        plain: bool,
         #[arg(long, value_enum, default_value_t)]
         preview: PreviewArg,
         /// The audio output to use instead of audio_device in aion.json.
@@ -201,11 +231,16 @@ fn main() -> ExitCode {
                 file,
                 sound,
                 once,
+                plain,
                 preview,
                 device,
                 midi,
             }) => run_playback(
-                cli.json,
+                Wanted {
+                    json: cli.json,
+                    plain,
+                    once,
+                },
                 &Request {
                     file: &file,
                     sound: sound.as_deref(),
@@ -324,15 +359,20 @@ fn library_root() -> Result<PathBuf, Error> {
 }
 
 /// Runs `aion play`, which prints lines while it plays.
-fn run_playback(json: bool, request: &Request) -> ExitCode {
+fn run_playback(wanted: Wanted, request: &Request) -> ExitCode {
     let prepared =
         library_root().and_then(|root| play::prepare(&root, &SearchEnv::from_process(), request));
     let (playback, warnings) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            print_line(json, &error.into());
+            print_line(wanted.json, &error.into());
             return ExitCode::FAILURE;
         }
+    };
+    let presentation = presentation::choose(wanted, playback.material(), &Terminal::detect());
+    let json = match presentation {
+        Presentation::Json => true,
+        Presentation::Plain | Presentation::Monitor { .. } => false,
     };
     for warning in warnings {
         print_line(json, &Line::Warning(warning));

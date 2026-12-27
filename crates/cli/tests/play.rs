@@ -2,10 +2,11 @@
 //! SuperCollider.
 //!
 //! Nothing here makes sound: [`command`] is the only way that a test starts
-//! `aion`, and it sets `AION_SILENT=1`.
+//! `aion`, and it sets `AION_SILENT=1`. Only a pattern of nothing but MIDI
+//! tracks, which has no voices to hear, is also played with `AION_SILENT=0`.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Lines, Read};
+use std::io::{BufRead, BufReader, Lines, Read, Seek};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
@@ -90,7 +91,11 @@ struct Playing {
 
 impl Playing {
     fn start(library: &TempDir, args: &[&str]) -> Self {
-        let mut child = command(library, args).spawn().unwrap();
+        Self::spawn(&mut command(library, args))
+    }
+
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command.spawn().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         Self {
             child,
@@ -411,11 +416,85 @@ fn text_shows_the_pattern_tempo_and_bars() {
 #[test]
 fn it_ends_when_nobody_reads_its_output() {
     let library = library(PATTERN);
-    let mut aion = Playing::start(&library, &["play", "main.js", "--json"]);
-    aion.next_of("bar");
-    aion.lines = None;
-    assert_eq!(aion.wait().code(), Some(1));
-    assert_clean(&library, 1);
+    for (run, flag) in ["--json", "--plain"].into_iter().enumerate() {
+        let mut aion = Playing::start(&library, &["play", "main.js", flag]);
+        // Both print the start first, and then each bar.
+        aion.line().unwrap();
+        aion.lines = None;
+        assert_eq!(aion.wait().code(), Some(1), "{flag}");
+        assert_clean(&library, run + 1);
+    }
+}
+
+/// Stdin is a file, so that what was read from it shows in its position.
+#[test]
+fn line_logs_and_json_read_no_input_and_write_no_control_codes() {
+    let library = library(PATTERN);
+    let input = library.path().join("input");
+    fs::write(&input, " q\n \n").unwrap();
+    let runs: [(&[&str], &str); 6] = [
+        (&[], "cycle 1, bar 2"),
+        (&["--plain"], "cycle 1, bar 2"),
+        (&["--json"], r#""bar":2"#),
+        (&["--json", "--plain"], r#""bar":2"#),
+        (&["--sound", "low"], "low: tone"),
+        (&["--sound", "low", "--plain"], "low: tone"),
+    ];
+    for (run, (flags, awaited)) in runs.into_iter().enumerate() {
+        let mut input = fs::File::open(&input).unwrap();
+        let args = [&["play", "main.js"][..], flags].concat();
+        let mut command = command(&library, &args);
+        command
+            .env("TERM", "xterm-256color")
+            .stdin(input.try_clone().unwrap());
+        let mut aion = Playing::spawn(&mut command);
+        let mut output = String::new();
+        while !output.contains(awaited) {
+            output += &(aion.line().unwrap() + "\n");
+        }
+        aion.signal("INT");
+        while let Some(line) = aion.line() {
+            output += &(line + "\n");
+        }
+        assert_eq!(aion.wait().code(), Some(0), "{flags:?}");
+        output += &aion.errors();
+
+        let last = output.lines().last().unwrap();
+        if flags.contains(&"--json") {
+            for line in output.lines() {
+                let line: Value = serde_json::from_str(line).unwrap();
+                assert!(line["type"].is_string(), "{line}");
+            }
+            assert_eq!(last, r#"{"type":"stop","reason":"interrupted"}"#);
+        } else {
+            assert!(output.starts_with("playing main.js"), "{output}");
+            assert_eq!(last, "stopped");
+        }
+        let is_control = |c: char| c.is_control() && c != '\n';
+        assert!(!output.contains(is_control), "{output:?}");
+        assert_eq!(input.stream_position().unwrap(), 0, "{flags:?}");
+        assert_clean(&library, run + 1);
+    }
+}
+
+#[test]
+fn clipping_shows_in_a_line_log_and_in_json() {
+    let library = library(PATTERN);
+    let loud = TONE.replace("0, amp)", "0, amp * 20)");
+    fs::write(library.path().join("engines/tone.scd"), loud).unwrap();
+    let run = |flag: &str| {
+        let args = ["play", "main.js", "--sound", "low", "--once", flag];
+        let output = command(&library, &args).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{text}{errors}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = run("--plain");
+    assert!(text.contains("\nclipping: "), "{text}");
+    assert!(text.ends_with("\nstopped\n"), "{text}");
+    let text = run("--json");
+    assert!(text.contains(r#"{"type":"clip","over_db":"#), "{text}");
 }
 
 #[test]
@@ -644,5 +723,64 @@ fn a_signal_a_second_after_the_first_ends_a_stop_that_hangs() {
             assert!(Instant::now() < deadline, "scsynth {pid} is still running");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+}
+
+/// Muting is about the audio only: MIDI is sent the same way with and without
+/// `AION_SILENT`, whatever the output looks like.
+#[test]
+fn muting_changes_neither_the_midi_nor_the_output_format() {
+    let name = format!("aion-cli-muted-{}", std::process::id());
+    let (sender, received) = mpsc::channel();
+    let client = Client::new(&name).unwrap();
+    let _port = client
+        .virtual_destination(&name, move |packets| {
+            for packet in packets.iter() {
+                let _ = sender.send(packet.data().to_vec());
+            }
+        })
+        .unwrap();
+    let library = library("export default pattern({ bpm: 480 }, [midi(5).play('x...')])");
+
+    let mut starts = Vec::new();
+    let runs = [
+        ("1", "--json"),
+        ("0", "--json"),
+        ("1", "--plain"),
+        ("0", "--plain"),
+    ];
+    for (run, (silent, flag)) in runs.into_iter().enumerate() {
+        let args = ["play", "main.js", flag, "--midi", &name];
+        let mut command = command(&library, &args);
+        command.env("AION_SILENT", silent);
+        let mut aion = Playing::spawn(&mut command);
+        let is_muted = silent == "1";
+        if flag == "--json" {
+            let start = aion.next();
+            assert_eq!(start["silent"], is_muted, "{start}");
+            assert_eq!(start["midi"], name.as_str());
+            while aion.next_of("bar")["cycle"] != 3 {}
+        } else {
+            assert_eq!(aion.line().unwrap(), "playing main.js");
+            let line = aion.line().unwrap();
+            assert_eq!(line.ends_with(", muted by AION_SILENT"), is_muted, "{line}");
+            while aion.line().unwrap() != "cycle 3, bar 1" {}
+        }
+        aion.signal("INT");
+        assert_eq!(aion.wait().code(), Some(0));
+        assert_clean(&library, run + 1);
+
+        std::thread::sleep(Duration::from_millis(100));
+        let bytes: Vec<u8> = received.try_iter().flatten().collect();
+        assert_eq!(bytes.first(), Some(&0xfa), "{silent} {flag}");
+        assert_eq!(bytes.last(), Some(&0xfc), "{silent} {flag}");
+        let count = |status: u8| bytes.iter().filter(|byte| **byte == status).count();
+        assert!(count(0x94) >= 2, "{bytes:x?}");
+        assert_eq!(count(0x94), count(0x84), "{bytes:x?}");
+        // Start, the clock and the notes of the first bar.
+        starts.push(bytes[..100].to_vec());
+    }
+    for start in &starts {
+        assert_eq!(start, &starts[0]);
     }
 }

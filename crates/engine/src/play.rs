@@ -170,6 +170,17 @@ pub struct Request<'a> {
     pub midi: Option<&'a str>,
 }
 
+/// What a [`Playback`] plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Material {
+    /// The pattern of the file, until it is stopped.
+    Loop,
+    /// One sound.
+    Sound,
+    /// The sounds of a batch, one after another.
+    Batch,
+}
+
 /// Everything that is needed to play, checked and compiled.
 pub struct Playback {
     file: String,
@@ -238,6 +249,14 @@ pub fn prepare(
 }
 
 impl Playback {
+    pub fn material(&self) -> Material {
+        match self.version.program {
+            Program::Loop(_) => Material::Loop,
+            Program::Sounds(_, false) => Material::Sound,
+            Program::Sounds(_, true) => Material::Batch,
+        }
+    }
+
     /// Plays until something sets `stop`, or until the sounds are over if they
     /// play only once. When this returns, `scsynth` is gone and `stop` is set.
     ///

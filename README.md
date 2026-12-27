@@ -53,7 +53,7 @@ needs no library.
 | `aion inspect` | List the engines' parameters, and what each `.js` file holds |
 | `aion export <file.js>` | Render the file's sounds to `exports/`; `--sound <name>` for one sound or batch, `--profile stereo` for 24-bit stereo |
 | `aion export <file.js> --pattern` | Render the pattern to one WAV; `--cycles <n>`, `--tail-wrap` for a loop |
-| `aion play <file.js>` | Loop the pattern until Ctrl-C; `--sound <name>`, `--once`, `--preview stereo`, `--device <name>`, `--midi <name>` |
+| `aion play <file.js>` | Loop the pattern until Ctrl-C; `--sound <name>`, `--once`, `--plain`, `--preview stereo`, `--device <name>`, `--midi <name>` |
 | `aion analyze <file.wav>` | Measure a WAV: levels, loudness, brightness, onsets and more |
 
 Only `play` uses the audio device, and the others work while it runs.
@@ -73,6 +73,32 @@ Every command takes `--json`. All but `play` print one line:
 An export in which only some sounds fail has both `error` and `result`. `play`
 prints one object per line as things happen, each with a `type`, its errors and
 help too. `AGENTS.md` in a library describes them.
+
+`aion play` picks its output once, when it starts, and `AION_SILENT` has no part
+in that:
+
+- `--json` gives the JSON lines, whatever else is given.
+- Otherwise `--plain` gives an ordinary line log, in a terminal too. You get one
+  as well with `--once` or a batch, when `TERM` is unset, `dumb` or `unknown`,
+  and unless stdin and stdout are both a terminal that runs `aion` in the
+  foreground.
+- A line log and the JSON lines read no input, leave the terminal as it was and
+  have no terminal control codes. There is no interactive monitor yet, so without
+  `--json` you currently always get the line log.
+
+A program or coding agent should start with `aion check --json`. To audition one
+sound without hearing it, and end by itself:
+
+```sh
+AION_SILENT=1 aion play patterns/first.js --sound kick --once --json
+```
+
+A pattern loop, and a sound without `--once`, play until they are stopped, with
+Ctrl-C or `SIGTERM`. `AION_SILENT` only mutes the audio: the audio device is
+still opened, and MIDI notes, clock, start and stop are still sent. To check a
+pattern without any device, use `aion check` or
+`aion export <file.js> --pattern`. `--json` is no permission to trigger external
+hardware.
 
 | Exit code | Meaning |
 | --- | --- |
