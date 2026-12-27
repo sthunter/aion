@@ -23,6 +23,9 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
+// T-53 connects it to the player.
+#[cfg_attr(not(test), expect(dead_code))]
+mod monitor;
 mod presentation;
 mod signals;
 
