@@ -508,7 +508,16 @@ fn show_pattern(pattern: &InspectedPattern) -> String {
         let steps: String = track
             .steps
             .iter()
-            .map(|step| if step.is_some() { 'x' } else { '.' })
+            .enumerate()
+            .map(|(i, step)| {
+                if step.is_some() {
+                    'x'
+                } else if track.ties.binary_search(&i).is_ok() {
+                    '-'
+                } else {
+                    '.'
+                }
+            })
             .collect();
         let settings = match &track.instrument {
             InspectedInstrument::Sound(sound) => show_settings(sound),

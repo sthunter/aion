@@ -723,3 +723,45 @@ fn nonpositive_gate_shorthand_reports_the_play_call() {
         "{diagnostic:?}"
     );
 }
+
+#[test]
+fn guide_bassline_checks_and_renders_like_explicit_gates() {
+    let guide = include_str!("../src/init/library-guide.md");
+    let source = guide
+        .split_once("four-bar bassline")
+        .unwrap()
+        .1
+        .split_once("```js")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let dir = pattern_library(source);
+    let root = dir.path();
+    fs::write(
+        root.join("engines/bass.scd"),
+        include_str!("../src/init/bass.scd"),
+    )
+    .unwrap();
+    aion_engine::check::check(root, &SearchEnv::from_process()).unwrap();
+    let (_, mapped) = bounce(root, STEREO);
+    fs::write(
+        root.join("main.js"),
+        r#"
+        const steps = Array(64).fill(null)
+        const hit = (i, note, duration = 0.08) => steps[i] = { note, duration }
+        hit(0, "F1", 0.5); hit(10, "C2"); hit(12, "F1")
+        hit(16, "F1", 0.4); hit(23, "C2"); hit(25, "Ab1", 0.35)
+        hit(32, "Ab1", 0.5); hit(42, "C2"); hit(44, "Ab1")
+        hit(48, "C2", 0.4); hit(55, "Ab1"); hit(60, "F1", 0.5)
+        export default pattern({ bpm: 120, bars: 4, swing: 60 }, [
+            sound("bass", { decay: 1 }).play(steps),
+        ])
+    "#,
+    )
+    .unwrap();
+    let (_, explicit) = bounce(root, STEREO);
+    assert!(mapped.iter().any(|x| x.abs() > 0.01));
+    assert!(mapped == explicit);
+}
