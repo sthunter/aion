@@ -72,3 +72,21 @@ fn usage_errors() {
     );
     assert_eq!(value["diagnostics"], json!([]));
 }
+
+#[test]
+fn help_says_how_programs_should_play() {
+    let text = stdout(&aion(&["--help"]));
+    assert!(text.contains("aion check --json"), "{text}");
+
+    let text = stdout(&aion(&["play", "--help"]));
+    for part in [
+        "--plain",
+        "aion check --json",
+        "AION_SILENT=1 aion play patterns/first.js --sound kick --once --json",
+        "until they are stopped",
+        "MIDI\n  notes, clock and start and stop are still sent",
+        "no permission to trigger external hardware",
+    ] {
+        assert!(text.contains(part), "{part:?} is not in {text}");
+    }
+}
