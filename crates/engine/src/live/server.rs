@@ -15,7 +15,7 @@ use super::{Preview, bus};
 use crate::config;
 use crate::osc::{self, Arg, Message, message};
 use crate::process::{Guarded, Scratch};
-use crate::render::{MEMORY_KB, RATE};
+use crate::render::MEMORY_KB;
 use crate::report::Error;
 
 /// How long `scsynth` may take to open the audio device. Generous because macOS
@@ -70,6 +70,15 @@ fn failed(reason: impl std::fmt::Display) -> Error {
     Error::new("scsynth_failed", format!("could not start audio: {reason}"))
 }
 
+// The nominal rate precedes the measured rate in /status.reply.
+fn has_nominal_rate(status: &Message) -> bool {
+    status
+        .args
+        .get(7)
+        .and_then(osc::Value::number)
+        .is_some_and(|rate| rate.is_finite() && rate > 0.0)
+}
+
 impl Server {
     /// Starts `scsynth` with the safety bus and `engines`, and returns once the
     /// bus runs.
@@ -88,23 +97,15 @@ impl Server {
         server.send(&message("/notify", &[Arg::Int(1)]))?;
         server.wait("/done", |_| true)?;
         server.send(&message("/status", &[]))?;
-        let mut rate = 0.0;
+        let mut valid_rate = false;
         server.wait("/status.reply", |status| {
-            rate = status
-                .args
-                .get(7)
-                .and_then(osc::Value::number)
-                .unwrap_or(0.0);
+            valid_rate = has_nominal_rate(status);
             true
         })?;
-        if (rate - f64::from(RATE)).abs() > 1.0 {
+        if !valid_rate {
             return Err(Error::new(
                 "audio_rate",
-                format!(
-                    "the audio device runs at {rate} Hz, but Aion needs {RATE} Hz; choose \
-                     another one with audio_device in {}",
-                    config::FILE_NAME
-                ),
+                "scsynth did not report a valid nominal sample rate for the audio device",
             ));
         }
 
@@ -141,7 +142,7 @@ impl Server {
         let mut command = Command::new(&settings.scsynth);
         command
             .args(["-u", &port.to_string(), "-B", "127.0.0.1"])
-            .args(["-i", "0", "-o", "2", "-S", &RATE.to_string()])
+            .args(["-i", "0", "-o", "2"])
             .args(["-m", MEMORY_KB])
             .args(["-r", &bus::GENERATORS.to_string()])
             // Clip at full scale whatever else goes wrong.
@@ -396,6 +397,30 @@ fn forward(output: impl Read, sender: &Sender<String>) {
         line.clear();
         if !text.is_empty() && sender.send(text).is_err() {
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use osc::Value::Number;
+
+    #[test]
+    fn status_requires_a_positive_finite_nominal_rate() {
+        let mut status = Message {
+            address: "/status.reply".into(),
+            args: vec![Number(1.0); 7],
+        };
+        assert!(!has_nominal_rate(&status));
+        status.args.extend([Number(0.0), Number(48000.0)]);
+        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            status.args[7] = Number(rate);
+            assert!(!has_nominal_rate(&status));
+        }
+        for rate in [44100.0, 48000.0] {
+            status.args[7] = Number(rate);
+            assert!(has_nominal_rate(&status));
         }
     }
 }

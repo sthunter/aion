@@ -165,6 +165,17 @@ fn both_through_bus(
     silent: bool,
     tone: &[(&str, f64)],
 ) -> [Vec<f32>; 2] {
+    tone_pattern(defs, preview, silent, tone, RATE, &[0])
+}
+
+fn tone_pattern(
+    defs: &Defs,
+    preview: Preview,
+    silent: bool,
+    tone: &[(&str, f64)],
+    rate: usize,
+    starts: &[u32],
+) -> [Vec<f32>; 2] {
     // A score: bundles of one message, each after its size.
     let mut score = Vec::new();
     let mut add = |seconds: u32, message: Vec<u8>| {
@@ -189,7 +200,9 @@ fn both_through_bus(
     for (name, value) in tone {
         voice.extend([Arg::Text(name), Arg::Float(*value as f32)]);
     }
-    add(0, message("/s_new", &voice));
+    for &start in starts {
+        add(start, message("/s_new", &voice));
+    }
     add(2, message("/g_dumpTree", &[Arg::Int(0), Arg::Int(0)]));
     // scsynth 3.14.1 crashes if a limiter still runs when it finishes.
     add(3, message("/g_deepFree", &[Arg::Int(0)]));
@@ -197,7 +210,15 @@ fn both_through_bus(
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("score.osc"), score).unwrap();
     let output = Command::new(installation().binaries.scsynth)
-        .args(["-N", "score.osc", "_", "out.wav", "48000", "WAV", "float"])
+        .args([
+            "-N",
+            "score.osc",
+            "_",
+            "out.wav",
+            &rate.to_string(),
+            "WAV",
+            "float",
+        ])
         .args(["-i", "0", "-o", "2", "-D", "0"])
         .current_dir(dir.path())
         .output()
@@ -208,10 +229,36 @@ fn both_through_bus(
     assert!(!posted.contains("FAILURE"), "{posted}");
 
     let wav = read_float(&fs::read(dir.path().join("out.wav")).unwrap()).unwrap();
-    assert_eq!((wav.rate as usize, wav.channels), (RATE, 2));
+    assert_eq!((wav.rate as usize, wav.channels), (rate, 2));
     let frames = wav.samples.as_chunks::<2>().0;
-    assert!(frames.len() >= 2 * RATE);
+    assert!(frames.len() >= 2 * rate);
     [0, 1].map(|channel| frames.iter().map(|frame| frame[channel]).collect())
+}
+
+#[test]
+fn two_beats_at_60_bpm_keep_their_pitch_and_spacing_through_the_live_bus() {
+    let defs = defs();
+    for rate in [44100, 48000] {
+        let [left, _] = tone_pattern(
+            &defs,
+            Preview::Stereo,
+            false,
+            &[("freq", 440.0), ("length", 0.75)],
+            rate,
+            &[0, 1],
+        );
+        for beat in left.chunks_exact(rate).take(2) {
+            // Allow one control block either side of the limiter's 20 ms delay.
+            let onset = beat.iter().position(|x| x.abs() > 0.01).unwrap();
+            assert!(onset.abs_diff(rate / 50) <= 64, "{rate}: {onset}");
+            let half_second = &beat[rate / 10..rate * 6 / 10];
+            let cycles = half_second
+                .windows(2)
+                .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+                .count();
+            assert!(cycles.abs_diff(220) <= 1, "{rate}: {cycles}");
+        }
+    }
 }
 
 /// The samples between two times in seconds.
@@ -452,14 +499,16 @@ fn record_while(live: &Live, defs: &Defs, play: impl FnOnce()) -> [Vec<f32>; 2] 
             // Voices start and end as well.
             let other = address.starts_with("/n_") && reply.args[0].int() != Some(PROBE_ID);
             if reply.address == address && !other {
-                return;
+                return reply;
             }
         }
     };
 
     send("/notify", &[Arg::Int(1)]);
     wait("/done");
-    let frames = RATE as i32 / 2;
+    send("/status", &[]);
+    let rate = wait("/status.reply").args[7].number().unwrap();
+    let frames = (rate / 2.0).round() as i32;
     send("/b_alloc", &[Arg::Int(0), Arg::Int(frames), Arg::Int(4)]);
     wait("/done");
     let probe = [
@@ -687,8 +736,8 @@ fn a_live_voice_keeps_its_noise_while_others_start() {
             started(last);
         }
         let start = voices.iter().position(|x| *x != 0.0).unwrap();
-        // The voice is 0.25 seconds long.
-        voices[start..][..2 * RATE / 5].to_vec()
+        // Compare 0.2 seconds of the 0.25 second voice in a half-second recording.
+        voices[start..][..voices.len() * 2 / 5].to_vec()
     };
     let alone = noise(0);
     assert!(peak(&alone) > 0.29, "{}", peak(&alone));
@@ -777,7 +826,7 @@ fn an_unknown_device_is_an_error() {
 
 /// With a stand-in for `scsynth` that only notes how it was started.
 #[test]
-fn the_command_line_sets_the_rate_channels_and_device() {
+fn the_command_line_sets_channels_and_device_but_leaves_the_rate_to_the_output() {
     let dir = tempfile::tempdir().unwrap();
     let mut installation = installation();
     let arguments = dir.path().join("arguments");
@@ -798,13 +847,17 @@ fn the_command_line_sets_the_rate_channels_and_device() {
     };
     let has = |arguments: &[String], pair: [&str; 2]| arguments.windows(2).any(|w| w == pair);
     let given = started(Some("My Headphones"));
-    for pair in [["-i", "0"], ["-o", "2"], ["-S", "48000"], ["-r", "8192"]] {
+    for pair in [["-i", "0"], ["-o", "2"], ["-r", "8192"]] {
         assert!(has(&given, pair), "{given:?}");
     }
     assert!(given.ends_with(&["-H".to_owned(), "My Headphones".to_owned()]));
     let port = given.iter().skip_while(|a| *a != "-u").nth(1).unwrap();
     assert_ne!(port.parse::<u16>().unwrap(), 0);
-    assert!(!started(None).contains(&"-H".to_owned()));
+    let default = started(None);
+    assert!(!default.contains(&"-H".to_owned()));
+    for args in [given, default] {
+        assert!(!args.contains(&"-S".to_owned()), "{args:?}");
+    }
 }
 
 #[test]
