@@ -116,6 +116,23 @@
     return value;
   };
 
+  const readDuration = (duration, where) => {
+    if (!(Number.isFinite(duration) && duration > 0)) {
+      throw new TypeError(
+        `${where} must be a number of seconds above 0, got ${show(duration)}`,
+      );
+    }
+  };
+
+  const readHit = (hit, where) => {
+    const entries = readParams(hit, where);
+    for (const [name, value] of entries) {
+      // Only compiled engine specs can distinguish a native duration control.
+      if (name === "gate") readDuration(value, `${where}: gate`);
+    }
+    return entries;
+  };
+
   const readSymbols = (symbols) => {
     if (!isPlainObject(symbols)) {
       throw new TypeError(`play(): symbols must be an object, got ${show(symbols)}`);
@@ -129,7 +146,7 @@
       if ("x.|-".includes(key) || key.trim() === "") {
         throw new TypeError(`${where} is reserved; choose another character`);
       }
-      hits.set(key, readParams(hit, where));
+      hits.set(key, readHit(hit, where));
     }
     return hits;
   };
@@ -210,11 +227,7 @@
       "seed",
       "vary",
     ]);
-    if (duration !== undefined && !(Number.isFinite(duration) && duration > 0)) {
-      throw new TypeError(
-        `sound(): duration must be a number of seconds above 0, got ${show(duration)}`,
-      );
-    }
+    if (duration !== undefined) readDuration(duration, "sound(): duration");
     readSeed(seed, "sound(): seed");
     if (typeof vary !== "boolean") {
       throw new TypeError(`sound(): vary must be true or false, got ${show(vary)}`);
@@ -229,7 +242,7 @@
       vary,
       stack: callStack(),
     };
-    return make("sound", data, { play: player({ sound: data }, readParams) });
+    return make("sound", data, { play: player({ sound: data }, readHit) });
   };
 
   const midi = (channel, options = {}) => {

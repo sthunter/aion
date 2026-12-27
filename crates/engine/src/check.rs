@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::diagnostic::{Diagnostic, Severity};
 use crate::engines::{Build, Compiler, DIRECTORY, RESERVED, Specs, Status};
 use crate::js::{self, Evaluation, NamedSound};
-use crate::pattern::{Instrument, Origin, Params, Sound, Structure};
+use crate::pattern::{Instrument, Origin, Params, Pattern, Sound, Structure};
 use crate::report::Error;
 use crate::sclang::Limits;
 use crate::supercollider::{self, SearchEnv};
@@ -262,6 +262,23 @@ fn validate(files: &[Source], build: &Build) -> Vec<Diagnostic> {
     problems.diagnostics
 }
 
+pub(crate) fn resolve_durations(pattern: &mut Pattern, build: &Build) {
+    let native: HashSet<_> = build
+        .engines
+        .iter()
+        .filter(|engine| {
+            engine
+                .specs
+                .as_ref()
+                .is_some_and(|specs| specs.contains_key("duration"))
+        })
+        .map(|engine| engine.name.as_str())
+        .collect();
+    if !native.is_empty() {
+        pattern.resolve_durations(|name| native.contains(name));
+    }
+}
+
 /// Compares the pattern of one file with the specs of its engines. Does not
 /// report engines that do not compile, see [`broken_engines`].
 pub(crate) fn check_pattern(file: &str, evaluation: &Evaluation, build: &Build) -> Vec<Diagnostic> {
@@ -396,6 +413,16 @@ impl<'a> Problems<'a> {
                     spec.min.min(spec.max),
                     spec.min.max(spec.max)
                 ),
+                None if function == "play" && name == "gate" => continue,
+                None if function == "play" && name == "duration" => {
+                    if *value <= 0.0 {
+                        format!("duration must be a number of seconds above 0, got {value}")
+                    } else if params.contains_key("gate") {
+                        "use either duration or gate, not both".to_owned()
+                    } else {
+                        continue;
+                    }
+                }
                 None if name == "seed" => "seed is not a parameter; set it in the options, as in \
                      sound(engine, params, { seed: 1 })"
                     .to_owned(),

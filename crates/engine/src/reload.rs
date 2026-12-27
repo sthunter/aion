@@ -155,7 +155,7 @@ impl Source {
     pub fn check(
         &self,
         evaluation: &Evaluation,
-        program: Program,
+        mut program: Program,
         build: &Build,
     ) -> Result<Version, Error> {
         let file = self.label();
@@ -173,6 +173,9 @@ impl Source {
             let mut error = Error::new("play_failed", format!("could not play {file}: {count}"));
             error.diagnostics = problems;
             return Err(error);
+        }
+        if let Program::Loop(pattern) = &mut program {
+            check::resolve_durations(pattern, build);
         }
         let midi = match &program {
             Program::Loop(pattern) if pattern.structure.has_midi() => Some(self.port()?),
