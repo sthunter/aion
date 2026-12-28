@@ -2,9 +2,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-use aion_engine::check::InspectedPattern;
+use aion_engine::check::{InspectedPattern, InspectedSound, SoundSettings};
 use aion_engine::diagnostic::Diagnostic;
 use aion_engine::osc::{self, after};
+use aion_engine::pattern::Params;
 use aion_engine::play::{LOOKAHEAD, Reason, Reload};
 use aion_engine::timeline::{Bar, Transport};
 
@@ -188,6 +189,8 @@ struct Fake {
     monitor: Monitor,
     timeline: Timeline,
     screen: Screen,
+    /// Nothing is shown of it until it is told to follow something.
+    meter: Meter,
     /// In milliseconds from the first bar.
     now: f64,
     /// The size of each text that was printed.
@@ -197,10 +200,11 @@ struct Fake {
 impl Fake {
     /// Audio runs, and nothing was sent so far.
     fn new(pattern: &InspectedPattern) -> Self {
-        let timeline = Timeline::default();
+        let (timeline, meter) = (Timeline::default(), Meter::default());
         let mut fake = Self {
-            monitor: Monitor::new(timeline.clone(), *ASCII),
+            monitor: Monitor::new(timeline.clone(), *ASCII).with_levels(meter.clone()),
             timeline,
+            meter,
             screen: Screen::new(WIDE, &["$ ls", "relay.js", "$ aion play relay.js"]),
             now: -100.0,
             printed: Vec::new(),
@@ -223,6 +227,20 @@ impl Fake {
 
     fn hear(&mut self, line: Line) {
         self.monitor.hear(line, self.time());
+    }
+
+    /// The level is reported for both channels.
+    fn level(&self, level: f32) {
+        self.meter.add([level; 2], self.time());
+    }
+
+    /// The strip and its label, without the time span.
+    #[track_caller]
+    fn strip(&self) -> String {
+        let lines = self.screen.text();
+        let strip = lines.iter().find_map(|line| line.strip_suffix(" s"));
+        let strip = strip.unwrap_or_else(|| panic!("{lines:#?}"));
+        strip[..30].to_owned()
     }
 
     /// Sends the bar that is heard from `milliseconds` on.
@@ -1105,6 +1123,276 @@ fn a_stalled_terminal_holds_up_nothing_and_no_frames_pile_up() {
     assert!(last.contains("(74900 more messages while the terminal was too slow)"));
     assert!(last.ends_with("stopped relay.js in loop 75000, bar 1\r\n"));
     assert!(last.len() < 10_000, "{}", last.len());
+}
+
+#[test]
+fn the_mix_moves_with_the_clock_and_a_pause_freezes_it() {
+    let pattern = slow(50.0, "x...");
+    let mut fake = Fake::new(&pattern);
+    fake.bar(&pattern, 0.0, (1, 1), 0);
+    fake.bar(&pattern, 2000.0, (2, 1), 0);
+    fake.meter.follow(at(0.0));
+    let blank = |label: &str| format!("{label:<10}{}", " ".repeat(20));
+    fake.go(0.0);
+    assert_eq!(fake.strip(), blank("Mix"));
+
+    // A loud report among silent ones. It is the 20th.
+    for index in 0..40 {
+        fake.now = f64::from(index) * 50.0 + 1.0;
+        fake.level(if index == 19 { 0.5 } else { 0.0 });
+        // As [`Desk`] does it, which nobody wakes for a level.
+        let end = fake.now + 49.0;
+        fake.run_until(end);
+        let strip = fake.strip();
+        let shown = strip.find('#').map(|at| at - 10);
+        // Two columns share a cell, and the newest is on the right.
+        let expected = (index >= 19).then(|| (39 - (index as usize - 19)) / 2);
+        assert_eq!(shown, expected, "{index}: {strip:?}");
+        assert_eq!(strip.matches('#').count(), usize::from(index >= 19));
+    }
+    // Every report makes a frame at most, and so does every step.
+    assert!(fake.printed.len() <= 40 + 16 + 1, "{}", fake.printed.len());
+
+    let transport = Transport::new(fake.timeline.clone());
+    transport.pause();
+    fake.go(2040.0);
+    fake.screen.assert_shows("Pausing");
+    let held = Bar {
+        at: at(2000.0),
+        cycle: 2,
+        bar: 1,
+        revision: 0,
+        pattern: Arc::new(pattern.clone()),
+    };
+    fake.meter.hold(at(2050.0));
+    fake.timeline.hold(held.clone(), 1);
+    fake.go(2080.0);
+    fake.screen.assert_shows("Paused");
+    let frozen = fake.strip();
+    assert!(frozen.contains('#'));
+    // However long it takes, and whatever is still reported.
+    let frames = fake.printed.len();
+    for index in 0..100 {
+        fake.now = 2100.0 + f64::from(index) * 50.0;
+        fake.level(0.9);
+        fake.run_until(fake.now + 50.0);
+    }
+    assert_eq!(fake.printed.len(), frames);
+    assert_eq!(fake.strip(), frozen);
+    // It does not keep looking for more either.
+    assert_eq!(fake.monitor.wait(fake.time()), POLL);
+
+    // Another size is a reason to draw, but not to go on.
+    for (width, is_shown) in [(33, false), (60, true)] {
+        fake.screen.resize(Size { width, height: 24 });
+        assert!(fake.go(fake.now + 50.0));
+        let text = fake.screen.text();
+        assert_eq!(text.iter().any(|line| line.starts_with("Mix ")), is_shown);
+    }
+    assert_eq!(fake.strip(), frozen);
+
+    transport.resume();
+    fake.meter.follow(at(fake.now + 50.0));
+    let time = fake.time();
+    fake.timeline.resume(
+        Bar {
+            at: at(fake.now),
+            ..held
+        },
+        1,
+        time,
+    );
+    fake.go(fake.now + 40.0);
+    fake.screen.assert_shows("Playing");
+    assert_eq!(fake.strip(), blank("Mix"));
+    fake.now += 60.0;
+    fake.level(0.5);
+    fake.go(fake.now);
+    assert_eq!(fake.strip(), format!("{}#", &blank("Mix")[..29]));
+}
+
+#[test]
+fn missing_levels_leave_a_hole_that_moves_on() {
+    let pattern = slow(50.0, "x...");
+    let mut fake = Fake::new(&pattern);
+    fake.bar(&pattern, 0.0, (1, 1), 0);
+    fake.meter.follow(at(0.0));
+    for index in 0..10 {
+        fake.now = f64::from(index) * 50.0;
+        fake.level(0.5);
+    }
+    fake.go(460.0);
+    assert!(fake.strip().ends_with(" #####"), "{:?}", fake.strip());
+    // No more of them come, but time goes on.
+    fake.run_until(850.0);
+    fake.go(900.0);
+    assert!(fake.strip().ends_with(" #####    "), "{:?}", fake.strip());
+    fake.level(0.5);
+    fake.go(940.0);
+    assert!(fake.strip().ends_with("######   #"), "{:?}", fake.strip());
+}
+
+fn sound(freq: f64) -> Line {
+    Line::Sound(InspectedSound {
+        name: "low".to_owned(),
+        settings: SoundSettings {
+            engine: "tone".to_owned(),
+            params: Params::from([("freq".to_owned(), freq)]),
+            duration: None,
+            seed: 7,
+            vary: false,
+        },
+    })
+}
+
+#[test]
+fn a_sound_leaves_its_trace_until_the_next_one_starts() {
+    let mut fake = Fake::new(&slow(50.0, ""));
+    fake.hear(Line::Start(Start {
+        silent: true,
+        sounds: Some(vec!["low".to_owned()]),
+        ..start()
+    }));
+    fake.go(0.0);
+    let play = |fake: &mut Fake, start: f64, freq: f64, levels: &[f32]| {
+        fake.now = start;
+        fake.meter.trace("low", at(start));
+        fake.now += 15.0;
+        fake.hear(sound(freq));
+        for level in levels {
+            fake.level(*level);
+            let end = fake.now + 50.0;
+            while fake.now < end {
+                fake.go(fake.now);
+                fake.now += fake.monitor.wait(fake.time()).as_secs_f64() * 1000.0 + 0.01;
+            }
+        }
+        fake.screen.assert_shows("Playing   Muted    Ctrl-C stop");
+        fake.meter.hold(fake.time());
+        let later = fake.now + 40.0;
+        fake.go(later);
+    };
+    play(&mut fake, 100.0, 50.0, &[0.5, 0.1, 0.01, 0.0]);
+    let expected = [
+        "$ ls",
+        "relay.js",
+        "$ aion play relay.js",
+        "Audio, muted  default output  digitakt (mono)",
+        "low: tone { freq: 50 }, seed 7",
+        "low       #:                     2 s",
+        "Ended     Muted    Ctrl-C stop",
+    ];
+    assert_eq!(fake.screen.text(), expected);
+    // It stays without another frame.
+    let frames = fake.printed.len();
+    fake.go(60_000.0);
+    assert_eq!(fake.printed.len(), frames);
+    assert_eq!(fake.monitor.wait(fake.time()), POLL);
+
+    // A save that cannot be used changes nothing about it.
+    fake.timeline.fail(Some(failure()));
+    fake.hear(Line::Error {
+        code: "js_failed",
+        message: "could not evaluate relay.js; what played before goes on".to_owned(),
+        diagnostics: vec![failure()],
+    });
+    fake.go(61_000.0);
+    let text = fake.screen.text();
+    assert_eq!(text[text.len() - 3..][..2], expected[5..]);
+    assert_eq!(
+        text.last().unwrap(),
+        "relay.js:18  Unknown step \"?\"  -  Keeping last valid sound"
+    );
+
+    // The next one replaces it, and its clipping is told in words.
+    fake.timeline.fail(None);
+    fake.hear(reload(Change::Structural));
+    play(&mut fake, 62_000.0, 70.0, &[0.8, 0.8, 0.8]);
+    fake.hear(Line::Clip { over_db: 3.0 });
+    fake.go(fake.now + 40.0);
+    let text = fake.screen.text();
+    let block = text.iter().position(|line| line.contains("freq: 70"));
+    let expected = [
+        "low: tone { freq: 70 }, seed 7",
+        "low       ##                     2 s",
+        "Ended     Muted    Ctrl-C stop",
+        "Clipping  3.0 dB too loud, lower amp",
+        "Reloaded",
+    ];
+    assert_eq!(text[block.unwrap()..], expected);
+    assert_eq!(text.iter().filter(|line| line.ends_with("2 s")).count(), 1);
+    play(&mut fake, 70_000.0, 70.0, &[0.1]);
+    fake.screen.assert_hides("Clipping");
+
+    // A batch, which a save can make of it, has no trace.
+    fake.meter.clear();
+    fake.go(71_000.0);
+    fake.screen.assert_hides(" 2 s");
+    fake.screen.assert_hides("Ended");
+    fake.hear(Line::Stop {
+        reason: Reason::Interrupted,
+    });
+    fake.go(72_000.0);
+    assert_eq!(
+        fake.screen.text().last().unwrap(),
+        "stopped relay.js; clipped in 1 sound, up to 3.0 dB too loud"
+    );
+}
+
+/// The levels of ten hours, while the terminal takes nothing.
+#[test]
+fn a_stalled_terminal_piles_up_no_levels() {
+    let pattern = slow(50.0, "x...");
+    let (timeline, meter) = (Timeline::default(), Meter::default());
+    let monitor = Monitor::new(timeline, *ASCII).with_levels(meter.clone());
+    let desk = Desk::new(monitor, osc::now);
+    let (sender, lines) = mpsc::channel();
+    let is_stuck = Arc::new(AtomicBool::new(false));
+    let (go_on, gate) = mpsc::channel();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let mut terminal = Stalled {
+        is_stuck: is_stuck.clone(),
+        go_on: gate,
+        writes: writes.clone(),
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| desk.listen(lines));
+        scope.spawn(|| desk.draw(&mut terminal, || WIDE));
+        meter.follow(osc::now());
+        sender
+            .send(Line::Start(Start {
+                pattern: Some(pattern.clone()),
+                ..start()
+            }))
+            .unwrap();
+        let began = Instant::now();
+        while !is_stuck.load(Ordering::SeqCst) {
+            assert!(began.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The player's part, which waits for nobody.
+        let mut slowest = Duration::ZERO;
+        for _ in 0..720_000 {
+            let sent = Instant::now();
+            meter.add([0.5; 2], osc::now());
+            slowest = slowest.max(sent.elapsed());
+        }
+        assert!(slowest < LOOKAHEAD, "{slowest:?}");
+        assert_eq!(meter.look(osc::now()).unwrap().levels.len(), 40);
+        assert!(writes.lock().unwrap().is_empty());
+        // The terminal goes on, and shows how it is now.
+        go_on.send(()).unwrap();
+        go_on.send(()).unwrap();
+        while writes.lock().unwrap().len() < 2 {
+            assert!(began.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop((go_on, sender));
+    });
+    let writes = writes.lock().unwrap();
+    assert!(!writes[0].contains('#'), "{writes:?}");
+    assert!(writes[1].contains(&"#".repeat(10)), "{writes:?}");
+    assert!(writes.iter().all(|text| text.len() < 1000));
 }
 
 #[test]

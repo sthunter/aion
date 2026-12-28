@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use aion_engine::js;
 use aion_engine::live::{Preview, SILENT_VAR, bus};
+use aion_engine::meter::Meter;
 use aion_engine::osc::{self, Arg, Message, message};
 use aion_engine::pattern::{Pattern, STEPS_PER_BAR};
 use aion_engine::play::{Line, Reason, Request, prepare};
@@ -220,6 +221,7 @@ pub struct Voice {
 pub struct Session {
     pub lines: Receiver<Line>,
     pub timeline: Timeline,
+    pub meter: Meter,
     /// `None` if it plays sounds.
     pub transport: Option<Transport>,
     pub stop: Arc<AtomicBool>,
@@ -315,10 +317,10 @@ impl Session {
         // through the standard library, which locks it.
         MUTE.call_once(|| unsafe { std::env::set_var(SILENT_VAR, "1") });
 
-        let (playback, warnings) =
+        let (mut playback, warnings) =
             prepare(library.path(), &SearchEnv::from_process(), request).unwrap();
         assert_eq!(warnings, []);
-        let timeline = playback.timeline();
+        let (timeline, meter) = (playback.timeline(), playback.meter());
         let transport = playback.transport();
         if let Some(transport) = &transport {
             before(transport);
@@ -333,6 +335,7 @@ impl Session {
         let session = Self {
             lines,
             timeline,
+            meter,
             transport,
             stop,
             player: Some(player),

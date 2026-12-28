@@ -16,8 +16,8 @@ pub enum Presentation {
     Json,
     /// An ordinary line log, which reads no input and has no control codes.
     Plain,
-    /// An interactive terminal, where a pattern gets a grid that follows it. A
-    /// sound still gets the same lines as with [`Presentation::Plain`].
+    /// An interactive terminal, where a pattern gets a grid that follows it, and a
+    /// single sound a trace of its levels.
     Monitor {
         /// Whether the monitor may read keys. It may for a pattern only.
         keys: bool,

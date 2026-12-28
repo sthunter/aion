@@ -37,6 +37,7 @@ use crate::js::NamedSound;
 use crate::live::bus::CEILING;
 use crate::live::{Event, Live, Loudest, Preview};
 use crate::master::decibels;
+use crate::meter::{INTERVAL, Meter};
 use crate::midi::{self, Opening, Output, PULSES_PER_BAR, Port};
 use crate::osc::{NOW, after, between, earlier, now};
 use crate::pattern::{self, Difference, Params, Pattern, SAME_TIME, STEPS_PER_BAR, Structure};
@@ -203,6 +204,8 @@ pub struct Playback {
     /// `None` to play sounds only once.
     reloader: Option<Reloader>,
     timeline: Timeline,
+    /// `None` if nobody shows the levels.
+    meter: Option<Meter>,
 }
 
 /// Gets ready to play without opening the audio device. The diagnostics are
@@ -264,6 +267,7 @@ pub fn prepare(
         version,
         reloader,
         timeline: Timeline::default(),
+        meter: None,
     };
     Ok((playback, warnings))
 }
@@ -280,6 +284,12 @@ impl Playback {
     /// Where to look up what is heard while it plays. Nobody has to.
     pub fn timeline(&self) -> Timeline {
         self.timeline.clone()
+    }
+
+    /// Where to look up how loud it is while it plays. Unless this is called, the
+    /// levels are dropped. A batch has none.
+    pub fn meter(&mut self) -> Meter {
+        self.meter.get_or_insert_default().clone()
     }
 
     /// Pauses and resumes the pattern, also before it runs. Nobody has to. `None`
@@ -353,6 +363,8 @@ impl Playback {
             stop,
             lines,
             timeline: &self.timeline,
+            meter: self.meter.as_ref(),
+            audition: None,
             is_pause_wanted: false,
             voices: HashMap::new(),
             started: HashSet::new(),
@@ -437,6 +449,10 @@ struct Player<'a> {
     stop: &'a AtomicBool,
     lines: &'a Sender<Line>,
     timeline: &'a Timeline,
+    meter: Option<&'a Meter>,
+    /// The voice to trace, once `scsynth` says that it started, and the name of
+    /// its sound.
+    audition: Option<(i32, String)>,
     /// What the timeline said last.
     is_pause_wanted: bool,
     /// The voices that have not ended.
@@ -647,6 +663,9 @@ impl Player<'_> {
         let mut course = Course::new(pattern, after(now(), self.lookahead));
         let mut upcoming = Upcoming::new();
         let mut pause: Option<Pause> = None;
+        if let Some(meter) = self.meter {
+            meter.follow(now());
+        }
         loop {
             if let Some(update) = self.update.take() {
                 self.apply(update, &mut course.pattern, &mut course.next);
@@ -878,6 +897,10 @@ impl Player<'_> {
             }
             None => course.bar_of(step),
         };
+        // First, so that whoever sees the pause sees the last levels too.
+        if let Some(meter) = self.meter {
+            meter.hold(now());
+        }
         self.timeline.hold(bar, step);
     }
 
@@ -894,6 +917,11 @@ impl Player<'_> {
             course.free = step;
             step
         };
+        if let Some(meter) = self.meter {
+            // `scsynth` works ahead, so the first report with this step in it can
+            // come a little before it is heard.
+            meter.follow(earlier(time, INTERVAL));
+        }
         let (bar, step) = course.bar_of(step);
         self.timeline.resume(bar, step, now());
     }
@@ -1064,6 +1092,9 @@ impl Player<'_> {
         is_batch: bool,
         mut time: u64,
     ) -> Result<(), Halt> {
+        if let Some(meter) = self.meter.filter(|_| is_batch) {
+            meter.clear();
+        }
         for NamedSound { name, sound } in sounds {
             let seed = sound.synth_seed();
             let voice = loop {
@@ -1080,6 +1111,7 @@ impl Player<'_> {
                 self.listen_or_update(after(now(), LOOKAHEAD), None)?;
                 time = after(now(), LOOKAHEAD);
             };
+            self.audition = (!is_batch).then(|| (voice, name.clone()));
             let number = self.announce(time);
             self.listen_or_update(time, None)?;
             self.begin(number, Line::Sound(check::inspect_sound(name, sound)));
@@ -1115,7 +1147,11 @@ impl Player<'_> {
             let voice = self.voices.keys().next().copied();
             self.listen_or_update(after(time, LOOKAHEAD), voice)?;
         }
-        self.listen_or_update(after(now(), TAIL), None)
+        self.listen_or_update(after(now(), TAIL), None)?;
+        if let Some(meter) = self.meter {
+            meter.hold(now());
+        }
+        Ok(())
     }
 
     /// Tells `scsynth` when the next bar or sound starts.
@@ -1256,10 +1292,21 @@ impl Player<'_> {
 
     fn hear(&mut self, event: Event) -> Result<(), Halt> {
         match event {
-            Event::Levels(_) => {}
+            Event::Levels(levels) => {
+                if let Some(meter) = self.meter {
+                    meter.add(levels.rms, now());
+                }
+            }
             Event::Loudest(loudest) => self.watch(loudest),
             Event::Started(voice) => {
                 self.started.insert(voice);
+                // It comes in order with the levels. By the clock, the start would
+                // be off by how far `scsynth` works ahead.
+                if let Some(meter) = self.meter
+                    && let Some((_, name)) = self.audition.take_if(|(id, _)| *id == voice)
+                {
+                    meter.trace(&name, now());
+                }
             }
             Event::Ended(voice) => {
                 self.voices.remove(&voice);

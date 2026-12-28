@@ -84,7 +84,7 @@ fn watches_until_a_signal() {
     let desk = Desk::new(Monitor::new(timeline, style), osc::now);
     std::thread::scope(|scope| {
         let _watched = keyboard.watched();
-        scope.spawn(|| keyboard.watch(&desk, &transport, &stop));
+        scope.spawn(|| keyboard.watch(&desk, Some(&transport), &stop));
         let deadline = Instant::now() + 2 * PATIENCE;
         while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));

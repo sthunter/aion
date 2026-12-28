@@ -1,4 +1,5 @@
-//! The inline grid of a looping pattern, as lines of text.
+//! The inline grid of a looping pattern, and the trace of a sound, as lines of
+//! text.
 //!
 //! Rendering reads no clock, environment or terminal, and writes to none: the
 //! same [`View`], [`Size`] and [`Style`] always give the same lines.
@@ -10,11 +11,13 @@ use std::ffi::OsString;
 use aion_engine::check::{InspectedInstrument, InspectedPattern, InspectedTrack};
 use aion_engine::diagnostic::Diagnostic;
 use aion_engine::live::Preview;
+use aion_engine::meter::Reading;
 use aion_engine::pattern::STEPS_PER_BAR;
 use aion_engine::play::Start;
 use unicode_width::UnicodeWidthChar;
 
 pub mod live;
+mod strip;
 pub mod theme;
 
 use theme::{Palette, Role, Theme};
@@ -102,7 +105,7 @@ impl State {
     }
 }
 
-/// What one frame shows.
+/// What one frame shows of a pattern.
 #[derive(Debug, Clone)]
 pub struct View<'a> {
     pub file: &'a str,
@@ -122,6 +125,32 @@ pub struct View<'a> {
     pub clipping: Option<f64>,
     /// Why the last save is not what plays.
     pub failure: Option<&'a Diagnostic>,
+    /// The levels of the last two seconds.
+    pub mix: Option<&'a Reading>,
+}
+
+/// What one frame shows of a single sound.
+#[derive(Debug, Clone, Default)]
+pub struct Audition<'a> {
+    /// The levels since the sound started, which stay once it has ended. `None`
+    /// before the first one, and for a batch.
+    pub trace: Option<&'a Reading>,
+    pub muted: bool,
+    /// The same as in [`View`].
+    pub reloaded: bool,
+    pub clipping: Option<f64>,
+    pub failure: Option<&'a Diagnostic>,
+}
+
+/// What is told below what plays.
+struct News<'a> {
+    failure: Option<&'a Diagnostic>,
+    /// What goes on in spite of the failure.
+    kept: &'static str,
+    clipping: Option<f64>,
+    /// When the pattern that waits starts.
+    pending: Option<&'static str>,
+    reloaded: bool,
 }
 
 /// What to print once, before the first frame: where audio and MIDI go.
@@ -156,7 +185,23 @@ pub fn frame(view: &View, size: Size, style: Style) -> Vec<String> {
 
     // The header, the caret and the state always fit, and so do two rows of
     // tracks, one of which can tell how many are hidden.
-    let mut messages = messages(view, &text);
+    let is_paused = view.state.is_paused();
+    let news = News {
+        failure: view.failure,
+        kept: if is_paused {
+            "Keeping last valid pattern"
+        } else {
+            "Playing last valid pattern"
+        },
+        clipping: view.clipping,
+        pending: view.pending.then_some(if is_paused {
+            "starts at bar 1 on resume"
+        } else {
+            "starts at the next bar"
+        }),
+        reloaded: view.reloaded,
+    };
+    let mut messages = messages(&news, &text);
     messages.truncate(rows - 3 - tracks.len().min(2));
     let room = rows - 3 - messages.len();
     let shown = if tracks.len() <= room {
@@ -201,8 +246,54 @@ pub fn frame(view: &View, size: Size, style: Style) -> Vec<String> {
         let plural = if hidden == 1 { "" } else { "s" };
         lines.push(text.cut(&format!("+{hidden} more track{plural}")));
     }
-    lines.push(footer(view, &text));
+    // Without sounds, there is nothing to measure. It never takes the room of
+    // anything else.
+    let has_sounds = tracks
+        .iter()
+        .any(|track| matches!(track.instrument, InspectedInstrument::Sound(_)));
+    let mix = view.mix.filter(|_| has_sounds && tracks.len() < room);
+    lines.extend(mix.and_then(|mix| strip::row("Mix", mix, &text)));
+    // What pressing it does now, which changes as soon as it was pressed.
+    let key = match view.state {
+        State::Playing | State::Resuming => "Space pause",
+        State::Pausing | State::Paused => "Space resume",
+    };
+    let key = view.keys.then_some(key);
+    lines.push(footer(view.state.name(), view.muted, key, &text));
     lines.append(&mut messages);
+    lines
+}
+
+/// The same for a single sound. What the sound is was printed above.
+pub fn audition(view: &Audition, size: Size, style: Style) -> Vec<String> {
+    let text = Text::new(size, style);
+    if size.width == 0 || size.height == 0 {
+        return Vec::new();
+    }
+    let rows = (size.height - 1).max(1);
+    // Nothing says when a batch has ended, which a save can make of the sound.
+    let state = view.trace.map_or("", |trace| match trace.is_live {
+        true => "Playing",
+        false => "Ended",
+    });
+    let mut lines = vec![footer(state, view.muted, None, &text)];
+    lines.extend(messages(
+        &News {
+            failure: view.failure,
+            kept: "Keeping last valid sound",
+            clipping: view.clipping,
+            pending: None,
+            reloaded: view.reloaded,
+        },
+        &text,
+    ));
+    lines.truncate(rows);
+    let trace = view.trace.filter(|_| lines.len() < rows);
+    let trace = trace.and_then(|trace| {
+        let sound = text.clean(trace.sound.as_deref().unwrap_or_default());
+        strip::row(&sound, trace, &text)
+    });
+    lines.splice(0..0, trace);
     lines
 }
 
@@ -277,15 +368,9 @@ fn header(view: &View, text: &Text) -> String {
     text.cut(&format!("{file}  {bar}"))
 }
 
-fn footer(view: &View, text: &Text) -> String {
-    let state = view.state.name();
-    // What pressing it does now, which changes as soon as it was pressed.
-    let key = match view.state {
-        State::Playing | State::Resuming => "Space pause",
-        State::Pausing | State::Paused => "Space resume",
-    };
-    let muted = view.muted.then_some("Muted");
-    let key = view.keys.then_some(key);
+/// The state, and which keys do something. Whether it is muted is the last to go.
+fn footer(state: &str, is_muted: bool, key: Option<&str>, text: &Text) -> String {
+    let muted = is_muted.then_some("Muted");
     let stop = Some("Ctrl-C stop");
     let mut line = String::new();
     for fields in [[muted, key, stop], [muted, key, None], [muted, None, None]] {
@@ -298,35 +383,30 @@ fn footer(view: &View, text: &Text) -> String {
     text.cut(line.trim_end())
 }
 
-/// What is told below the grid, the most urgent first.
-fn messages(view: &View, text: &Text) -> Vec<String> {
+/// The lines for the news, the most urgent first.
+fn messages(news: &News, text: &Text) -> Vec<String> {
     let mut messages = Vec::new();
-    if let Some(failure) = view.failure {
-        messages.push(failure_line(view, failure, text));
+    if let Some(failure) = news.failure {
+        messages.push(failure_line(failure, news.kept, text));
     }
-    if let Some(over_db) = view.clipping {
+    if let Some(over_db) = news.clipping {
         let line = text.cut(&format!("Clipping  {over_db:.1} dB too loud, lower amp"));
         messages.push(text.mark(Role::Error, "Clipping", &line));
     }
-    if view.pending {
-        let when = if view.state.is_paused() {
-            "starts at bar 1 on resume"
-        } else {
-            "starts at the next bar"
-        };
+    if let Some(when) = news.pending {
         messages.push(text.cut(&format!("Reload pending  {when}")));
     }
-    if view.reloaded {
+    if news.reloaded {
         let line = text.cut("Reloaded");
         messages.push(text.mark(Role::Success, "Reloaded", &line));
     }
     messages
 }
 
-/// Where and why, and that playing goes on. A message that does not fit ends
+/// Where and why, and what is kept. A message that does not fit ends
 /// with the command that prints all of it. Only the place is in color, or the
 /// cause if there is no place.
-fn failure_line(view: &View, failure: &Diagnostic, text: &Text) -> String {
+fn failure_line(failure: &Diagnostic, kept: &str, text: &Text) -> String {
     let mut place = String::new();
     if let Some(file) = &failure.file {
         place = text.clean(file);
@@ -342,13 +422,8 @@ fn failure_line(view: &View, failure: &Diagnostic, text: &Text) -> String {
     } else {
         place.trim_end().to_owned()
     };
-    let state = if view.state.is_paused() {
-        "Keeping"
-    } else {
-        "Playing"
-    };
     let dot = if text.style.unicode { "·" } else { "-" };
-    let whole = format!("{line}  {dot}  {state} last valid pattern");
+    let whole = format!("{line}  {dot}  {kept}");
     if width(&whole) <= text.width {
         return text.mark(Role::Error, &marked, &whole);
     }

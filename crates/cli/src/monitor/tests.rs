@@ -1,4 +1,5 @@
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use aion_engine::check::{MidiSettings, SoundSettings};
 use aion_engine::pattern::Params;
@@ -13,7 +14,7 @@ fn style(unicode: bool, vars: &[(&str, &str)]) -> Style {
     Style { unicode, palette }
 }
 
-static UNICODE: LazyLock<Style> = LazyLock::new(|| style(true, &[("NO_COLOR", "1")]));
+pub(super) static UNICODE: LazyLock<Style> = LazyLock::new(|| style(true, &[("NO_COLOR", "1")]));
 pub(super) static ASCII: LazyLock<Style> = LazyLock::new(|| style(false, &[("NO_COLOR", "1")]));
 
 /// The text without the color codes.
@@ -117,6 +118,22 @@ fn view(pattern: &InspectedPattern) -> View<'_> {
         reloaded: false,
         clipping: None,
         failure: None,
+        mix: None,
+    }
+}
+
+/// Two seconds in which each of four hits fades away.
+fn mix() -> Reading {
+    let hit = [-10.0, -20.0, -25.0, -40.0, -50.0, -70.0];
+    let levels = (0..40).map(|column| {
+        let level = hit.get(column % 10).map(|db: &f32| 10f32.powf(db / 20.0));
+        Some(level.unwrap_or(0.0))
+    });
+    Reading {
+        sound: None,
+        levels: levels.collect(),
+        column: Duration::from_millis(50),
+        is_live: true,
     }
 }
 
@@ -670,4 +687,248 @@ fn a_failure_is_colored_however_it_is_cut() {
             assert_eq!(uncolored(last), *plain.last().unwrap());
         }
     }
+}
+
+#[test]
+fn the_mix_is_a_strip_below_the_grid() {
+    let groove = groove();
+    let mix = mix();
+    let view = View {
+        mix: Some(&mix),
+        muted: true,
+        ..view(&groove)
+    };
+    let expected = "
+relay.js  126 BPM  swing 54%  bar 1/4  loop 3
+                     ^
+01 kick    ■··· ■··· ■··· ■···
+02 snare   ···· ■··· ···· ■···
+03 hat     ■·■· ··■■ ·■·· ·■■·
+04 bass    ■─── ···· ■─■· ····
+05 bass    ···· ···· ···■ ··■─
+06 MIDI 3  ■··· ···· ■··· ····
+Mix       ⣷⣦⡀  ⣷⣦⡀  ⣷⣦⡀  ⣷⣦⡀     2 s
+Playing   Muted    Space pause    Ctrl-C stop";
+    assert_frame(&view, SMALL, *UNICODE, expected);
+    let ascii = frame(&view, SMALL, *ASCII);
+    assert_fits(&ascii, SMALL);
+    assert_eq!(ascii[8], "Mix       #*.  #*.  #*.  #*.     2 s");
+    // The same two seconds, however wide it is.
+    let wide = Size {
+        width: 300,
+        height: 60,
+    };
+    assert_eq!(
+        frame(&view, wide, *UNICODE)[8],
+        frame(&view, SMALL, *UNICODE)[8]
+    );
+
+    // Before there is anything to show, its place is there.
+    let silence = Reading {
+        levels: vec![None; 40],
+        ..mix.clone()
+    };
+    let view = View {
+        mix: Some(&silence),
+        ..view
+    };
+    let blank = format!("Mix       {}   2 s", " ".repeat(20));
+    assert_eq!(frame(&view, SMALL, *UNICODE)[8], blank);
+}
+
+#[test]
+fn a_pattern_without_sounds_has_no_mix() {
+    let mix = mix();
+    for tracks in [vec![midi(1, "x..."), midi(2, "x...")], Vec::new()] {
+        let pattern = pattern(tracks);
+        let view = view(&pattern);
+        let expected = frame(&view, LARGE, *UNICODE);
+        let view = View {
+            mix: Some(&mix),
+            ..view
+        };
+        assert_eq!(frame(&view, LARGE, *UNICODE), expected);
+    }
+}
+
+#[test]
+fn the_mix_goes_before_anything_else_does() {
+    let groove = groove();
+    let failure = failure();
+    let mix = mix();
+    let news = [
+        view(&groove),
+        View {
+            clipping: Some(1.0),
+            failure: Some(&failure),
+            pending: true,
+            reloaded: true,
+            ..view(&groove)
+        },
+    ];
+    let color = style(true, &[]);
+    for without in news {
+        let with = View {
+            mix: Some(&mix),
+            ..without.clone()
+        };
+        let mut seen = [false; 2];
+        for width in 0..=90 {
+            for height in 0..=30 {
+                let size = Size { width, height };
+                for style in [*ASCII, *UNICODE, color] {
+                    let mut lines = frame(&with, size, style);
+                    assert_fits(&lines, size);
+                    let at = lines.iter().position(|line| line.starts_with("Mix "));
+                    seen[usize::from(at.is_some())] = true;
+                    if let Some(at) = at {
+                        // Right above the state.
+                        assert!(lines[at + 1].starts_with("Playing "), "{lines:#?}");
+                        assert!(lines[at].ends_with("2 s"));
+                        lines.remove(at);
+                    }
+                    assert_eq!(lines, frame(&without, size, style), "{size:?}");
+                }
+            }
+        }
+        assert_eq!(seen, [true, true]);
+    }
+}
+
+#[test]
+fn the_strip_has_a_color_of_its_own_and_clipping_a_label() {
+    let groove = groove();
+    // Loud all the time, and nothing at all.
+    for level in [Some(1.0), None] {
+        let mix = Reading {
+            levels: vec![level; 40],
+            ..mix()
+        };
+        let color = style(true, &[]);
+        let clipped = View {
+            mix: Some(&mix),
+            clipping: Some(2.0),
+            ..view(&groove)
+        };
+        let lines = frame(&clipped, LARGE, color);
+        let cell = if level.is_some() { "⣿" } else { " " };
+        let strip = color.palette.paint(Role::Visualizer, &cell.repeat(20));
+        assert_eq!(lines[8], format!("Mix       {strip}   2 s"));
+        let label = color.palette.paint(Role::Error, "Clipping");
+        assert_eq!(lines[10], format!("{label}  2.0 dB too loud, lower amp"));
+        // Loud alone is not clipping.
+        let loud = View {
+            clipping: None,
+            ..clipped
+        };
+        let lines = frame(&loud, LARGE, color).join("\n");
+        assert!(!lines.contains("Clipping"));
+    }
+}
+
+fn kick(is_live: bool) -> Reading {
+    Reading {
+        sound: Some("kick".to_owned()),
+        levels: mix().levels[..5].to_vec(),
+        is_live,
+        ..mix()
+    }
+}
+
+#[track_caller]
+fn assert_audition(view: &Audition, size: Size, expected: &[&str]) {
+    let lines = audition(view, size, *UNICODE);
+    assert_fits(&lines, size);
+    assert_eq!(lines, expected);
+}
+
+#[test]
+fn a_sound_has_a_trace_with_its_name() {
+    let trace = kick(true);
+    let playing = Audition {
+        trace: Some(&trace),
+        ..Audition::default()
+    };
+    // The third cell has only its left half.
+    let strip = "kick      ⣷⣦⡀                    2 s";
+    assert_audition(&playing, LARGE, &[strip, "Playing   Ctrl-C stop"]);
+    let trace = kick(false);
+    let failure = failure();
+    let held = Audition {
+        trace: Some(&trace),
+        muted: true,
+        clipping: Some(3.0),
+        failure: Some(&failure),
+        ..Audition::default()
+    };
+    let state = "Ended     Muted    Ctrl-C stop";
+    let cause = "relay.js:18  Unknown step \"?\"  ·  Keeping last valid sound";
+    let clipping = "Clipping  3.0 dB too loud, lower amp";
+    assert_audition(&held, LARGE, &[strip, state, cause, clipping]);
+    // The strip is the first to go, whether the terminal is low or narrow.
+    let low = Size {
+        width: 80,
+        height: 4,
+    };
+    assert_audition(&held, low, &[state, cause, clipping]);
+    let narrow = Size {
+        width: 35,
+        height: 24,
+    };
+    let lines = audition(&held, narrow, *UNICODE);
+    assert_eq!(lines[0], state);
+    assert_eq!(lines.len(), 3);
+    assert_audition(&Audition::default(), LARGE, &["          Ctrl-C stop"]);
+}
+
+#[test]
+fn a_trace_fits_whatever_its_sound_is_called() {
+    let failure = failure();
+    for name in [
+        "a",
+        "sixteen_letters_",
+        &"long_name".repeat(20),
+        "太鼓太鼓太鼓",
+    ] {
+        let trace = Reading {
+            sound: Some(name.to_owned()),
+            column: Duration::from_millis(50 << 24),
+            ..kick(false)
+        };
+        let view = Audition {
+            trace: Some(&trace),
+            muted: true,
+            reloaded: true,
+            clipping: Some(1.0),
+            failure: Some(&failure),
+        };
+        for width in 0..=90 {
+            for height in 0..=10 {
+                let size = Size { width, height };
+                for style in [*ASCII, *UNICODE, style(true, &[])] {
+                    let lines = audition(&view, size, style);
+                    assert_fits(&lines, size);
+                    // What cannot be left out.
+                    let has_state = lines.iter().any(|line| line.starts_with("Ended"));
+                    assert_eq!(has_state, height > 0 && width > 6, "{size:?}: {lines:#?}");
+                }
+            }
+        }
+    }
+    let trace = Reading {
+        sound: Some("sixteen_letters_".to_owned()),
+        ..kick(false)
+    };
+    let view = Audition {
+        trace: Some(&trace),
+        ..Audition::default()
+    };
+    let wide = &audition(&view, SMALL, *UNICODE)[0];
+    assert_eq!(wide, "sixteen_letters_  ⣷⣦⡀                    2 s");
+    let narrow = Size {
+        width: 40,
+        height: 12,
+    };
+    let cut = &audition(&view, narrow, *UNICODE)[0];
+    assert_eq!(cut, "sixteen_le…  ⣷⣦⡀                    2 s");
 }

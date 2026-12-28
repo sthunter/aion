@@ -1078,3 +1078,151 @@ fn sounds_have_no_transport() {
     assert!(session.transport.is_none());
     session.finish(Reason::Finished);
 }
+
+/// The levels as they are now, and whether more are to come.
+fn levels(session: &Session) -> (Vec<Option<f32>>, bool) {
+    let reading = session.meter.look(osc::now()).unwrap();
+    (reading.levels, reading.is_live)
+}
+
+fn is_near(level: Option<f32>, expected: f32) -> bool {
+    level.is_some_and(|level| (level - expected).abs() < 0.1 * expected)
+}
+
+/// The RMS of `blip`.
+const TONE: f32 = 0.070_71;
+
+/// All of these are muted, and yet measured.
+#[test]
+fn the_meter_follows_a_pattern_and_starts_afresh_after_a_pause() {
+    // A bar takes two seconds. The long hit goes on for half a second of the next
+    // bar, and the short one starts with that bar.
+    let library = library(
+        "export default pattern({ bpm: 120 }, [
+            sound('blip', { length: 1.5 }).play('.... .... x... ....'),
+            sound('blip', { length: 0.4 }).play('x... .... .... ....'),
+        ])",
+    );
+    let mut session = Session::start(&library, &request(Preview::Digitakt));
+    session.wait_for_step(2, 7.5);
+    // The long one alone for a second, both, and then silence.
+    let (before, is_live) = levels(&session);
+    assert!(is_live);
+    assert_eq!(before.len(), 40);
+    let all = |columns: &[Option<f32>], level| columns.iter().all(|l| is_near(*l, level));
+    assert!(all(&before[3..20], TONE), "{before:?}");
+    let both = 2.0 * TONE;
+    assert!(all(&before[23..28], both), "{before:?}");
+    let is_silent = |level: &Option<f32>| level.is_some_and(|level| level < 1e-3);
+    assert!(before[34..].iter().all(is_silent), "{before:?}");
+
+    // On the step after the next hit.
+    session.wait_for_step(2, 9.2);
+    session.transport().pause();
+    let (step, _) = session.wait_for_pause();
+    let held = levels(&session);
+    assert!(!held.1);
+    assert!(
+        held.0.iter().flatten().any(|level| *level > 0.05),
+        "{held:?}"
+    );
+    sleep(500);
+    assert_eq!(levels(&session), held);
+
+    session.resume(step);
+    // From before the step until now, there is nothing of what was before.
+    let (fresh, is_live) = levels(&session);
+    assert!(is_live);
+    let count = fresh.iter().flatten().count();
+    assert!(count <= 3, "{fresh:?}");
+    assert!(
+        fresh.iter().flatten().all(|level| *level < 1e-3),
+        "{fresh:?}"
+    );
+    sleep(1000);
+    let count = levels(&session).0.iter().flatten().count();
+    assert!((17..=24).contains(&count), "{count}");
+    session.finish(Reason::Interrupted);
+}
+
+#[test]
+fn the_meter_has_the_louder_channel_and_only_silence_for_rests() {
+    let library = library("export default pattern({ bpm: 240 }, [sound('blip').play('....')])");
+    // Only on the right, and only on the left.
+    let panned = BLIP.replace("! 2)", "* [pan > 0, pan < 0])");
+    let panned = panned.replace("length = 0.2|", "length = 0.2, pan = 0|");
+    let panned = panned.replace("\\blip", "\\panned");
+    let panned = panned.replace("(specs: (", "(specs: (pan: [-1, 1], ");
+    fs::write(library.path().join("engines/panned.scd"), panned).unwrap();
+    let mut session = Session::start(&library, &request(Preview::Stereo));
+    session.wait_for_bar((3, 1));
+    let (rests, _) = levels(&session);
+    assert!(rests.iter().flatten().count() > 30, "{rests:?}");
+    assert!(
+        rests.iter().flatten().all(|level| *level == 0.0),
+        "{rests:?}"
+    );
+    session.finish(Reason::Interrupted);
+
+    for pan in [-1, 1] {
+        let js = format!("export const one = sound('panned', {{ pan: {pan}, length: 0.5 }})");
+        fs::write(library.path().join("main.js"), js).unwrap();
+        let request = Request {
+            sound: Some("one"),
+            ..request(Preview::Stereo)
+        };
+        let mut session = Session::start(&library, &request);
+        session.finish(Reason::Finished);
+        let (trace, _) = levels(&session);
+        let loud = trace.iter().filter(|level| is_near(**level, TONE)).count();
+        assert!((8..=10).contains(&loud), "{pan}: {trace:?}");
+    }
+}
+
+#[test]
+fn a_sound_leaves_the_trace_of_its_whole_length() {
+    let library = library("");
+    let trace = |js: &str, name: &str| {
+        fs::write(library.path().join("main.js"), js).unwrap();
+        let request = Request {
+            sound: Some(name),
+            ..request(Preview::Digitakt)
+        };
+        let mut session = Session::start(&library, &request);
+        session.finish(Reason::Finished);
+        let reading = session.meter.look(osc::now());
+        if let Some(reading) = &reading {
+            assert!(!reading.is_live);
+            assert_eq!(reading.sound.as_deref(), Some(name));
+        }
+        reading
+    };
+    let loud = |levels: &[Option<f32>]| {
+        let is_loud = |level: &&Option<f32>| level.is_some_and(|level| level > 0.01);
+        // Its start is in the first two columns, however short it is.
+        assert!(
+            levels[..2].iter().any(|level| is_loud(&level)),
+            "{levels:?}"
+        );
+        levels.iter().filter(is_loud).count()
+    };
+    // Which part of a report they fall into is up to chance.
+    for (length, columns) in [(0.02, 1..=2), (0.2, 4..=6), (0.8, 16..=18)] {
+        let js = format!("export const one = sound('blip', {{ length: {length} }})");
+        let reading = trace(&js, "one").unwrap();
+        assert_eq!(reading.column, Duration::from_millis(50));
+        let count = loud(&reading.levels);
+        assert!(columns.contains(&count), "{length}: {count}, {reading:?}");
+        // Not much more than the sound.
+        assert!(reading.levels.len() <= count + 5, "{length}: {reading:?}");
+    }
+    // Too long for two seconds.
+    let reading = trace("export const long = sound('blip', { length: 3 })", "long").unwrap();
+    assert_eq!(reading.column, Duration::from_millis(100));
+    let count = loud(&reading.levels);
+    assert!((30..=32).contains(&count), "{count}, {reading:?}");
+
+    // The sounds of a batch have none.
+    let batch = "export const set = [1, 2].map(() => sound('blip'))";
+    assert_eq!(trace(batch, "set"), None);
+}
