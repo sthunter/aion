@@ -1,6 +1,10 @@
 //! Core of Aion: library configuration, JavaScript sounds and patterns,
 //! SuperCollider engines, and the types every command reports with.
 
+// The tests in here use the same helpers as those in `tests`.
+#[cfg(test)]
+extern crate self as aion_engine;
+
 pub mod analyze;
 pub mod check;
 pub mod config;

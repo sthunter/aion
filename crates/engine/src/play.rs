@@ -36,7 +36,7 @@ use crate::js::NamedSound;
 use crate::live::bus::CEILING;
 use crate::live::{Event, Live, Loudest, Preview};
 use crate::master::decibels;
-use crate::midi::{Output, PULSES_PER_BAR, Port};
+use crate::midi::{self, Opening, Output, PULSES_PER_BAR, Port};
 use crate::osc::{NOW, after, between, earlier, now};
 use crate::pattern::{self, Difference, Params, Pattern, SAME_TIME, STEPS_PER_BAR, Structure};
 use crate::reload::{self, Given, Program, Reloader, Source, Update, Version, Watched};
@@ -58,6 +58,10 @@ const TAIL: Duration = Duration::from_millis(100);
 
 /// How long a loaded update can wait until it is noticed.
 const TICK: Duration = Duration::from_millis(10);
+
+/// How long a save that needs the MIDI port waits for it here. Far less than
+/// [`LOOKAHEAD`], so that everything else is still sent in time.
+const OPENING: Duration = Duration::from_millis(20);
 
 /// The longest `duration` that is told apart from forever: about 30 years.
 const MAX_SECONDS: f64 = 1e9;
@@ -227,6 +231,12 @@ pub fn prepare(
     let (installation, warnings) = supercollider::locate(&config, env)?;
     let mut compiler = Compiler::new(root, &installation, Limits::default());
     let build = compiler.build()?;
+    if let Program::Loop(pattern) = &program
+        && pattern.structure.has_midi()
+    {
+        // Nothing plays yet that this could hold up.
+        midi::get_ready();
+    }
     let version = source.check(&evaluation, program, &build)?;
 
     let file = source.label();
@@ -351,11 +361,21 @@ impl Playback {
             clipping: Clipping::default(),
             lookahead: self.lookahead(),
             midi: None,
+            opening: None,
             midi_offset_ms: self.config.midi_offset_ms,
         };
         if let Some(port) = &self.version.midi {
             // Before anything can be heard.
-            player.midi = Some(player.open_midi(port).map_err(Halt::Failed)?);
+            let mut opening = player.open_midi(port);
+            let result = loop {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(Halt::Interrupted);
+                }
+                if let Some(result) = opening.wait(TICK) {
+                    break result;
+                }
+            };
+            player.midi = Some(result.map_err(Halt::Failed)?);
         }
         player.tell(Line::Start(Start {
             file: self.file.clone(),
@@ -435,6 +455,9 @@ struct Player<'a> {
     lookahead: Duration,
     /// Open once a pattern has had MIDI tracks.
     midi: Option<Output>,
+    /// The same, until it is open. The pattern goes on without it, and the device
+    /// starts with the next bar after that.
+    opening: Option<Opening>,
     midi_offset_ms: f64,
 }
 
@@ -868,12 +891,11 @@ impl Player<'_> {
         };
         if let Some(port) = &version.midi
             && self.midi.is_none()
+            && self.opening.is_none()
         {
-            match self.open_midi(port) {
-                Ok(midi) => self.midi = Some(midi),
-                // The next save tries again.
-                Err(error) => self.warn(Diagnostic::warning(error.message)),
-            }
+            self.opening = Some(self.open_midi(port));
+            // Mostly, it is open in time for the next bar.
+            self.take_opened(OPENING);
         }
         let mut is_told = !changed_engines.is_empty();
         if is_told {
@@ -1183,6 +1205,7 @@ impl Player<'_> {
                 !is_due
             });
             self.enforce_limits(ahead);
+            self.take_opened(Duration::ZERO);
             if self.update.is_none() {
                 self.update = self.updates.try_recv().ok();
             }
@@ -1271,11 +1294,24 @@ impl Player<'_> {
         }
     }
 
-    fn open_midi(&self, port: &Port) -> Result<Output, Error> {
+    fn open_midi(&self, port: &Port) -> Opening {
         let lines = self.lines.clone();
         Output::open(port, self.midi_offset_ms, move |problem| {
             let _ = lines.send(Line::Warning(Diagnostic::warning(problem)));
         })
+    }
+
+    /// Takes over the MIDI port if it is open by then, or says why it is not.
+    fn take_opened(&mut self, patience: Duration) {
+        let Some(result) = self.opening.as_mut().and_then(|o| o.wait(patience)) else {
+            return;
+        };
+        self.opening = None;
+        match result {
+            Ok(midi) => self.midi = Some(midi),
+            // The next save tries again.
+            Err(error) => self.warn(Diagnostic::warning(error.message)),
+        }
     }
 
     /// Stops the sound, `scsynth` and the MIDI device, and reports if that went
