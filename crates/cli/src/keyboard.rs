@@ -184,9 +184,27 @@ fn set(settings: &Settings) -> bool {
     unsafe { tcsetattr(0, TCSANOW, settings) == 0 }
 }
 
+/// Where Ctrl-Z could go wrong. Tests press it at just these moments.
+#[derive(Debug, Clone, Copy)]
+pub enum Moment {
+    /// The settings of the terminal are about to be changed.
+    Taking,
+    /// Ctrl-Z is being followed, and the process has not stopped yet.
+    Leaving,
+    /// The process goes on, and has done nothing yet.
+    Continued,
+}
+
+#[cfg(not(test))]
+pub fn reach(_: Moment) {}
+
+#[cfg(test)]
+pub use tests::reach;
+
 /// Lets keys come one by one and unseen, if the terminal is this process's to
 /// change. Returns whether it is so now.
 fn take() -> bool {
+    reach(Moment::Taking);
     let taken = HOLD.with(|hold| {
         if hold.is_closed || !is_foreground() {
             return false;
@@ -413,3 +431,6 @@ impl Drop for Keyboard {
         give_back();
     }
 }
+
+#[cfg(test)]
+mod tests;

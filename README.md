@@ -86,6 +86,12 @@ the next step that nothing was sent for. Until then it says `Pausing`, and then
 `Paused`. You can save while it is paused: new parameters are heard when it goes
 on, and new steps then start at bar 1.
 
+Ctrl-Z stops `aion` but not what is sounding. A synth voice or MIDI note that is
+held at that moment goes on until `fg`, and a MIDI device gets no Stop. To avoid
+that, press Space first, and Ctrl-Z once it says `Paused`. With a positive
+`midi_offset_ms`, wait that much longer, as MIDI notes and Stop are sent later by
+that.
+
 The caret and the state show where Aion's own clock is, and that is also what
 Space acts on. What you hear comes later, by the delay of the output. That is
 little for built-in speakers, but AirPlay or Bluetooth can go on sounding for a

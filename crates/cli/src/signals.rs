@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::keyboard;
+use crate::keyboard::{self, Moment};
 
 static STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
@@ -146,6 +146,7 @@ impl Drop for JobControl {
             unsafe { signal(number, before) };
         }
         if is_suspension_due() {
+            // The keyboard gave the terminal back before it dropped this.
             // SAFETY: it only sends a signal.
             unsafe { raise(SIGTSTP) };
         }
@@ -155,12 +156,22 @@ impl Drop for JobControl {
 /// Stops this process as Ctrl-Z does without a handler, and returns when it goes
 /// on. That is at once if no shell is there to let it go on.
 pub fn suspend() {
+    keyboard::reach(Moment::Leaving);
+    // The handler may have run before the settings of the terminal were changed.
+    // Only this thread changes them while it watches the keyboard, so they stay as
+    // they are now. This comes first, as from the next line on, Ctrl-Z stops the
+    // process at once.
+    keyboard::give_back();
+    // SAFETY: this is no handler.
+    unsafe { signal(SIGTSTP, SIG_DFL) };
+    // Pressed again until here, it asked for this same stop. It is never dropped
+    // later, as after the stop it asks for another one.
+    IS_SUSPENSION_DUE.store(false, Ordering::Relaxed);
+    // SAFETY: it only sends a signal.
+    unsafe { raise(SIGTSTP) };
+    keyboard::reach(Moment::Continued);
     // SAFETY: the handler only does what a signal handler may do.
-    unsafe {
-        signal(SIGTSTP, SIG_DFL);
-        raise(SIGTSTP);
-        install(SIGTSTP, on_suspend);
-    }
+    unsafe { install(SIGTSTP, on_suspend) };
 }
 
 extern "C" fn on_suspend(_: i32) {
