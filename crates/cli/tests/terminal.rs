@@ -893,15 +893,19 @@ fn a_sound_holds_its_trace_and_leaves_the_keyboard_alone() {
     fs::write(library.path().join("engines/tone.scd"), engine).unwrap();
     save(&PATTERN.replace("freq: 50", "freq: 60"));
     shell.wait_for("low: tone { freq: 60 }, seed 7", mark);
-    // The engine can come later than the file, and then it plays twice.
+    // The engine can come later than the file, and then it plays twice. So this
+    // goes by what is on the screen, and not by an end that was printed before.
     let deadline = Instant::now() + PATIENCE;
     let dots = |strip: &str| strip.chars().filter(|c| has_level(&c.to_string())).count();
     let long = loop {
-        let long = trace(&shell, mark);
-        if dots(&long) > dots(&short) {
-            break long;
+        let screen = shell.screen(start);
+        if let [.., strip, state] = &screen[..]
+            && state == "Ended     Muted    Ctrl-C stop"
+            && dots(strip) > dots(&short)
+        {
+            break strip.strip_suffix(" s").unwrap().to_owned();
         }
-        assert!(Instant::now() < deadline, "{short:?} {long:?}");
+        assert!(Instant::now() < deadline, "{short:?} {screen:#?}");
         std::thread::sleep(Duration::from_millis(100));
     };
     std::thread::sleep(Duration::from_millis(1500));
