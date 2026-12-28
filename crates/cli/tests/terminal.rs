@@ -477,12 +477,33 @@ fn screen(text: &str) -> Vec<String> {
     rows
 }
 
+/// The last strip of levels in what a terminal showed, from its label on.
+fn last_strip(text: &str) -> Option<&str> {
+    let line = text.split(['\r', '\n']).rev();
+    let mut strips = line.filter_map(|line| line.strip_suffix(" s\x1b[K"));
+    strips.next()
+}
+
+/// Whether there is any level in a strip.
+fn has_level(strip: &str) -> bool {
+    strip.contains(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+}
+
 #[test]
 fn space_pauses_and_resumes_and_ctrl_c_stops_without_enter() {
     let library = library(SLOW);
     let shell = Shell::start(&library);
     let start = shell.play();
     shell.wait_for("Playing   Muted    Space pause    Ctrl-C stop", start);
+
+    // Nothing is heard, but the levels show.
+    let deadline = Instant::now() + PATIENCE;
+    while !last_strip(&shell.text()[start..]).is_some_and(has_level) {
+        assert!(Instant::now() < deadline, "{}", shell.text());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let strip = last_strip(&shell.text()).unwrap().to_owned();
+    assert!(strip.starts_with("Mix       "), "{strip:?}");
 
     let mut waits = Vec::new();
     for _ in 0..5 {
@@ -597,7 +618,10 @@ fn every_end_leaves_the_terminal_as_it_was() {
         shell.assert_given_back();
 
         let screen = shell.screen(mark);
-        let is_block = |line: &String| line.contains("Space ") || line.contains("BPM");
+        let is_block = |line: &String| {
+            let parts = ["Space ", "BPM", "Mix "];
+            parts.iter().any(|part| line.contains(part))
+        };
         assert!(!screen.iter().any(is_block), "{screen:#?}");
         let after: Vec<_> = screen.iter().rev().take(3).rev().collect();
         if !last.is_empty() {
@@ -791,7 +815,9 @@ fn line_logs_and_json_leave_the_keyboard_alone() {
     let runs = [
         ("--json", r#""cycle":2"#, r#"{"type":"stop""#),
         ("--plain", "cycle 2, bar 1", "stopped"),
-        ("--sound low", "low: tone", "stopped"),
+        ("--sound low --plain", "low: tone", "stopped"),
+        // A batch.
+        ("--sound set", "set-2: tone", "stopped"),
     ];
     for (flags, awaited, last) in runs {
         let shell = Shell::start(&library);
@@ -810,10 +836,146 @@ fn line_logs_and_json_leave_the_keyboard_alone() {
         shell.wait_for("kept-2\r\n", mark);
         let text = shell.text()[mark..].to_owned();
         assert!(!text.contains('\x1b'), "{text:?}");
-        for word in ["Paus", "pause", "BPM"] {
+        assert_eq!(last_strip(&text), None);
+        assert!(!has_level(&text), "{text}");
+        for word in ["Paus", "pause", "BPM", "Ended"] {
             assert!(!text.contains(word), "{text}");
         }
         shell.assert_usable();
+    }
+}
+
+/// The trace of a sound that has ended, by the name of the sound.
+#[track_caller]
+fn trace(shell: &Shell, mark: usize) -> String {
+    shell.wait_for("Ended     Muted    Ctrl-C stop", mark);
+    let strip = last_strip(&shell.text()).unwrap().to_owned();
+    assert!(strip.starts_with("low       "), "{strip:?}");
+    assert!(strip.ends_with("   2"), "{strip:?}");
+    assert!(has_level(&strip), "{strip:?}");
+    strip
+}
+
+/// The rows of the block, which are all below the last line that stays.
+fn trace_rows(screen: &[String]) -> usize {
+    let parts = ["low    ", "Ended ", "Playing ", "Keeping "];
+    let is_block = |line: &&String| parts.iter().any(|part| line.contains(part));
+    screen.iter().filter(is_block).count()
+}
+
+#[test]
+fn a_sound_holds_its_trace_and_leaves_the_keyboard_alone() {
+    let library = library(PATTERN);
+    let save = |text: &str| fs::write(library.path().join("main.js"), text).unwrap();
+    let shell = Shell::start(&library);
+    let start = shell.run(&format!("{AION} play main.js --sound low"), "low: tone");
+    let short = trace(&shell, start);
+    shell.assert_given_back();
+    let screen = shell.screen(start);
+    assert_eq!(screen[screen.len() - 1], "Ended     Muted    Ctrl-C stop");
+    assert_eq!(screen[screen.len() - 2], format!("{short} s"));
+
+    // Held, without a single frame.
+    std::thread::sleep(Duration::from_millis(200));
+    let mark = shell.mark();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(shell.text()[mark..], *"");
+
+    // A save that cannot be used keeps it.
+    save("oops(");
+    shell.wait_for("Keeping last valid sound", mark);
+    assert_eq!(last_strip(&shell.text()), Some(&*short));
+
+    // The next one replaces it. This one takes longer.
+    let mark = shell.mark();
+    let engine = fs::read_to_string(library.path().join("engines/tone.scd")).unwrap();
+    let engine = engine.replace("0.1)", "0.9)");
+    fs::write(library.path().join("engines/tone.scd"), engine).unwrap();
+    save(&PATTERN.replace("freq: 50", "freq: 60"));
+    shell.wait_for("low: tone { freq: 60 }, seed 7", mark);
+    // The engine can come later than the file, and then it plays twice.
+    let deadline = Instant::now() + PATIENCE;
+    let dots = |strip: &str| strip.chars().filter(|c| has_level(&c.to_string())).count();
+    let long = loop {
+        let long = trace(&shell, mark);
+        if dots(&long) > dots(&short) {
+            break long;
+        }
+        assert!(Instant::now() < deadline, "{short:?} {long:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        trace_rows(&shell.screen(start)),
+        2,
+        "{:#?}",
+        shell.screen(start)
+    );
+
+    // Ctrl-Z takes it away, and `fg` brings it back as it was.
+    let aion = shell.job();
+    let long = last_strip(&shell.text()).unwrap_or(&long).to_owned();
+    shell.keys("\x1a");
+    shell.wait_for_shell();
+    shell.assert_usable();
+    assert_eq!(trace_rows(&shell.screen(start)), 0);
+    let mark = shell.run("fg", "Ended     Muted");
+    assert_eq!(shell.job(), aion);
+    assert_eq!(last_strip(&shell.text()[mark..]), Some(&*long));
+    shell.assert_given_back();
+
+    // In the background it prints nothing.
+    shell.keys("\x1a");
+    shell.wait_for_shell();
+    shell.run("bg", "$ ");
+    let mark = shell.mark();
+    save(PATTERN);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(shell.text()[mark..], *"");
+    shell.assert_usable();
+    let mark = shell.run("fg", "low: tone { freq: 50 }, seed 7");
+    shell.wait_for("Ended     Muted", mark);
+
+    // What was typed is still there for the shell.
+    shell.keys("echo kept-$((1+1))\n");
+    std::thread::sleep(Duration::from_millis(300));
+    shell.assert_given_back();
+    let mark = shell.mark();
+    kill("INT", aion);
+    shell.wait_for("stopped main.js", mark);
+    shell.wait_for("kept-2\r\n", mark);
+    shell.assert_usable();
+    assert_clean(&library, 1);
+}
+
+#[test]
+fn every_end_takes_the_trace_away() {
+    for (signals, status) in [(&["INT"][..], 0), (&["QUIT"], 128 + 3), (&["INT"; 2], 130)] {
+        let library = library(PATTERN);
+        let shell = Shell::start(&library);
+        let mark = shell.mark();
+        shell.keys(&format!("{AION} play main.js --sound low; echo ended $?\n"));
+        trace(&shell, mark);
+        let aion = shell.job();
+        if signals.len() > 1 {
+            // It waits for scsynth to end, until the second signal.
+            kill("STOP", pids(&library)[0]);
+        }
+        for (index, signal) in signals.iter().enumerate() {
+            if index > 0 {
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+            kill(signal, aion);
+        }
+        shell.wait_for(&format!("ended {status}\r\n$ "), mark);
+        let screen = shell.screen(mark);
+        assert_eq!(trace_rows(&screen), 0, "{screen:#?}");
+        assert_eq!(
+            screen[screen.len() - 2..],
+            [&format!("ended {status}"), "$ "]
+        );
+        shell.assert_usable();
+        assert_no_scsynth(&library);
     }
 }
 
@@ -878,13 +1040,19 @@ fn an_audition_ends_by_itself_with_nobody_there() {
     assert!(output.stderr.is_empty());
     assert_clean(&library, 1);
 
-    // The same in a terminal, where nobody presses a key.
+    // The same in a terminal, where nobody presses a key, also as text.
     let shell = Shell::start(&library);
-    let command = format!("{AION} {}; echo ended $?", args.join(" "));
-    let mark = shell.run(&command, "ended 0\r\n$ ");
-    let text = shell.text()[mark..].to_owned();
-    assert!(text.contains(r#"{"type":"stop","reason":"finished"}"#));
-    assert!(!text.contains('\x1b'), "{text:?}");
-    shell.assert_usable();
-    assert_clean(&library, 2);
+    for (count, last) in [
+        (5, "stopped"),
+        (6, r#"{"type":"stop","reason":"finished"}"#),
+    ] {
+        let command = format!("{AION} {}; echo ended $?", args[..count].join(" "));
+        let mark = shell.run(&command, "ended 0\r\n$ ");
+        let text = shell.text()[mark..].to_owned();
+        assert!(text.contains(last), "{text}");
+        assert!(!text.contains('\x1b'), "{text:?}");
+        assert!(!has_level(&text), "{text}");
+        shell.assert_usable();
+        assert_clean(&library, count - 3);
+    }
 }

@@ -156,11 +156,19 @@ new steps then start at bar 1. The grid shows Aion's own clock. The output has a
 delay that Aion does not know, which is long with AirPlay or Bluetooth, so the
 sound comes, pauses and goes on later than it is shown.
 
-It prints an ordinary line log when its output is redirected, with `--sound`, when
-`TERM` is unset, `dumb` or `unknown`, or when stdin and stdout are not both a
-terminal that runs it in the foreground and gives it the keys. `--plain` asks for
-the line log in a terminal too. A line log and the JSON lines read no input and
-have no terminal control codes.
+The strip `Mix` below the grid shows how loud Aion's own sounds were together in
+the last two seconds. With `--sound`, a single sound leaves such a strip from its
+start on, until the next save plays it again. It is a coarse envelope for the eye:
+the RMS of the louder channel in each 50 ms, from -60 dBFS up in steps of 15 dB.
+It is measured after the limiter and before muting, and has nothing of MIDI
+devices in it. Only a terminal shows it, never `--json`, a line log, a batch or
+`--once`. To measure a sound, export it and analyze the WAV.
+
+It prints an ordinary line log when its output is redirected, with `--once`, with
+a batch, when `TERM` is unset, `dumb` or `unknown`, or when stdin and stdout are
+not both a terminal that runs it in the foreground and gives it the keys.
+`--plain` asks for the line log in a terminal too. A line log and the JSON lines
+read no input and have no terminal control codes.
 
 To audition one sound without hearing it, and end by itself:
 

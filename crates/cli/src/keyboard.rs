@@ -9,6 +9,9 @@
 //! every way out that a process can see coming: at the end, before it is
 //! suspended, and from a signal handler that ends it at once.
 //!
+//! A single sound has no use for keys. Then nothing is read or changed, and only
+//! Ctrl-Z, `fg` and `bg` are followed, so that what is shown goes away in time.
+//!
 //! Nothing here waits for the terminal to print, as it may have stopped doing so.
 
 use std::cell::UnsafeCell;
@@ -255,6 +258,9 @@ fn give_back_from(hold: &mut Hold) -> bool {
     set(&original) && is_foreground
 }
 
+/// Whether something is shown without the keys.
+static IS_UNREAD: AtomicBool = AtomicBool::new(false);
+
 /// Like [`give_back`], right before a signal handler ends the process. Nothing
 /// changes the terminal after this. If the terminal still prints, it also clears
 /// the block of the monitor, at whose first row the cursor rests, so that the
@@ -264,7 +270,8 @@ pub fn give_back_for_good() {
         hold.is_closed = true;
         give_back_from(hold)
     });
-    if given != Some(true) {
+    let is_unread = IS_UNREAD.load(Ordering::Relaxed) && is_foreground();
+    if given != Some(true) && !is_unread {
         return;
     }
     let mut screen = [Poll {
@@ -295,8 +302,8 @@ pub fn wake() {
 /// The keyboard of the terminal, until this is dropped.
 pub struct Keyboard {
     /// Opened anew, as reading must never wait, and on stdin that setting would
-    /// be shared with the shell.
-    input: File,
+    /// be shared with the shell. `None` to leave the keys to the shell.
+    input: Option<File>,
     is_over: AtomicBool,
     /// Dropped last, so that no signal finds the terminal unguarded.
     _job_control: JobControl,
@@ -309,23 +316,35 @@ impl Keyboard {
     /// `None` if the terminal is not for this process to read from, or cannot be
     /// set up for it. Then it is as it was before.
     pub fn acquire() -> Option<Self> {
+        let input = File::options()
+            .read(true)
+            .custom_flags(O_NONBLOCK | O_NOCTTY)
+            .open("/dev/tty")
+            .ok()?;
+        let keyboard = Self::new(Some(input))?;
+        take().then_some(keyboard)
+    }
+
+    /// Reads no keys and leaves the settings of the terminal alone. `None` if the
+    /// terminal is not for this process to show anything in.
+    pub fn unread() -> Option<Self> {
+        let keyboard = Self::new(None)?;
+        IS_UNREAD.store(true, Ordering::Relaxed);
+        Some(keyboard)
+    }
+
+    fn new(input: Option<File>) -> Option<Self> {
         if !is_foreground() || !is_shown_in_foreground() {
             return None;
         }
         if NEWS.get().is_none() {
             let _ = NEWS.set(std::io::pipe().ok()?);
         }
-        let input = File::options()
-            .read(true)
-            .custom_flags(O_NONBLOCK | O_NOCTTY)
-            .open("/dev/tty")
-            .ok()?;
-        let keyboard = Self {
+        Some(Self {
             input,
             is_over: AtomicBool::new(false),
             _job_control: JobControl::take(),
-        };
-        take().then_some(keyboard)
+        })
     }
 
     /// Whoever holds the result keeps [`Keyboard::watch`] going.
@@ -335,12 +354,13 @@ impl Keyboard {
 
     /// Passes Space on to the monitor until `stop` is set, and suspends this
     /// process when asked to until it is no longer watched. While another program
-    /// has the terminal, it reads nothing and the monitor shows nothing.
-    pub fn watch(&self, desk: &Desk, transport: &Transport, stop: &AtomicBool) {
+    /// has the terminal, it reads nothing and the monitor shows nothing. Without a
+    /// `transport`, there is nothing for Space to do.
+    pub fn watch(&self, desk: &Desk, transport: Option<&Transport>, stop: &AtomicBool) {
         // Reading in the background then fails, and does not stop the process.
         // SAFETY: as in `Lock::with`.
         unsafe { pthread_sigmask(SIG_BLOCK, &signals::BACKGROUND_READ, std::ptr::null_mut()) };
-        let mut has_keys = true;
+        let mut has_keys = self.input.is_some();
         // Whether the terminal may have been another program's since the last look,
         // and whether the monitor knows.
         let mut is_away = false;
@@ -367,7 +387,7 @@ impl Keyboard {
                 // Otherwise, a shell took over in between, and it is still away.
                 if is_taken || is_foreground() {
                     has_keys = is_taken;
-                    desk.show(has_keys.then(|| transport.clone()));
+                    desk.show(transport.filter(|_| has_keys).cloned());
                     is_away = false;
                     is_hidden = false;
                 }
@@ -407,7 +427,7 @@ impl Keyboard {
         if files[0].found == 0 {
             return Some(0);
         }
-        match { &self.input }.read(&mut bytes) {
+        match self.input.as_ref()?.read(&mut bytes) {
             Ok(0) => None,
             Ok(count) => Some(bytes[..count].iter().filter(|byte| **byte == b' ').count()),
             Err(e) if e.kind() == ErrorKind::Interrupted => Some(0),
@@ -429,6 +449,7 @@ impl Drop for Watched<'_> {
 impl Drop for Keyboard {
     fn drop(&mut self) {
         give_back();
+        IS_UNREAD.store(false, Ordering::Relaxed);
     }
 }
 

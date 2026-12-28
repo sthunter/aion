@@ -71,6 +71,7 @@ relay.js    126 BPM    swing 54%    bar 1/4    loop 3
                     ^
 01 kick   ■··· ■··· ■··· ■···
 02 snare  ···· ■··· ···· ■···
+Mix       ⣿⣷⣦⡀⣸⣷⣦⣄⣿⣷⣦⡀⣸⣷⣦⣄⣿⣷⣦⡀   2 s
 Playing   Space pause    Ctrl-C stop
 ```
 
@@ -111,6 +112,48 @@ crashes cannot do that; `stty sane` then does.
 If Aion cannot read keys from the terminal, you get the line log that `--plain`
 asks for, with Ctrl-C and without Space.
 
+### The level strip
+
+`Mix`, below the grid, is how loud Aion's own sounds were together in the last
+two seconds, with now at the right. It is always as wide. A pause freezes it, and
+it starts afresh when the pattern goes on. If the terminal has no room for it, it
+goes before the grid and the keys do. A pattern of nothing but MIDI tracks has
+none.
+
+`aion play patterns/first.js --sound kick` shows the same strip for one sound,
+from its start on:
+
+```text
+kick: kick { amp: 0.55, decay: 0.35 }, seed 0
+kick      ⣿⣷⣦⣄                   2 s
+Ended     Ctrl-C stop
+```
+
+It stays when the sound has ended, so you can compare it with the next one, which
+replaces it when you save. A save with a mistake leaves it as it is. A sound of
+more than two seconds is shown in 4 seconds, 8 seconds and so on, as the number
+at the right says. A batch and `--once` print the line log and have no strip.
+
+- Each cell holds two columns of 50 ms, the left one first. A column is the RMS
+  level of the louder channel in that time, which is no peak. Shorter details
+  than that, and single cycles of a wave, cannot be seen.
+- The heights are fixed: one dot from -60 dBFS, two from -45, three from -30 and
+  four from -15. Anything below -60 dBFS is blank, and so is a time for which
+  there is no measurement.
+- It is measured inside Aion, after the limiter and before `AION_SILENT` mutes
+  the output. So it also moves when nothing is heard, and then the line below it
+  says `Muted`. It knows nothing of a Digitakt or other MIDI device, of the
+  volume of the Mac, or of the delay of the output.
+- Its height does not tell of clipping, as the limiter comes first. The word
+  `Clipping` does, with how much it was too loud.
+- Without a UTF-8 locale, and in Chinese, Japanese and Korean ones, where
+  terminals can draw such symbols two cells wide, each cell is one of `.`, `:`,
+  `*` and `#` for the louder of its columns. `--plain` shows no strip at all.
+
+With `--sound`, Aion reads no keys and leaves the terminal's settings alone. What
+you type is for the shell once Aion has ended, and until then the terminal shows
+it in the strip.
+
 ### Colors
 
 The interactive player has one palette for all your libraries. To change it,
@@ -130,7 +173,7 @@ palette:
 | Role | What it colors |
 | --- | --- |
 | `playhead` | The caret and the current step of each track |
-| `visualizer` | The history of audio levels |
+| `visualizer` | The level strip |
 | `error` | Failures and clipping |
 | `success` | A save that was loaded |
 
@@ -164,10 +207,13 @@ in that:
 
 - `--json` gives the JSON lines, whatever else is given.
 - Otherwise `--plain` gives an ordinary line log, in a terminal too. You get one
-  as well with `--sound`, when `TERM` is unset, `dumb` or `unknown`, and unless
-  stdin and stdout are both a terminal that runs `aion` in the foreground.
+  as well with `--once`, with a batch, when `TERM` is unset, `dumb` or `unknown`,
+  and unless stdin and stdout are both a terminal that runs `aion` in the
+  foreground.
 - Otherwise a pattern shows as a grid, and Space pauses it. If keys cannot be
-  read from the terminal, you get the line log.
+  read from the terminal, you get the line log. A single sound with `--sound`
+  shows its level strip, and reads no input.
+- The levels are only shown in a terminal. No line log or JSON line has them.
 - A line log and the JSON lines read no input, leave the terminal as it was and
   have no terminal control codes.
 

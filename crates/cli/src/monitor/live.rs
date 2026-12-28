@@ -1,10 +1,11 @@
-//! The block of lines that follows a pattern while it plays.
+//! The block of lines that follows a pattern, or a single sound, while it plays.
 //!
 //! It stays in the ordinary screen, below whatever the shell printed. Between
 //! two frames the cursor rests on the first row of the block. So a terminal that
 //! wraps lines anew after a resize takes the cursor along with the block, and
-//! nothing above the cursor ever has to be touched. Typed keys do not move it, see
-//! [`crate::keyboard`].
+//! nothing above the cursor ever has to be touched. With a pattern, typed keys do
+//! not move it, see [`crate::keyboard`]. With a sound they belong to the shell, and
+//! the terminal shows them in the block. After Enter, the block goes on a row lower.
 //!
 //! [`Monitor`] has no clock and no terminal: it is told what happened, and gives
 //! the text to print for a time and a size. It only knows the present. Frames
@@ -16,11 +17,12 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use aion_engine::meter::Meter;
 use aion_engine::osc::between;
 use aion_engine::play::{Change, Line, Start};
 use aion_engine::timeline::{Moment, Phase, Timeline, Transport};
 
-use super::{At, Size, State, Style, Text, View, frame, startup};
+use super::{At, Audition, Size, State, Style, Text, View, audition, frame, startup};
 
 /// The shortest time between two frames: at most 30 in a second.
 const FRAME: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(30));
@@ -41,6 +43,8 @@ const MAX_MESSAGES: usize = 100;
 /// What is on the screen, and what is still to be put there.
 pub struct Monitor {
     timeline: Timeline,
+    /// `None` to show no levels.
+    meter: Option<Meter>,
     style: Style,
     /// `None` until audio runs.
     start: Option<Start>,
@@ -78,13 +82,15 @@ struct Drawn {
     at: u64,
 }
 
-/// The engine reports it once in each bar that has it.
+/// The engine reports it once in each bar or sound that has it.
 #[derive(Default)]
 struct Clipping {
-    /// What to show, until a whole bar went by without any.
+    /// What to show, until a whole bar went by without any, or until the next
+    /// sound.
     over_db: Option<f64>,
     is_in_this_bar: bool,
-    bars: u64,
+    /// How many bars or sounds had it.
+    count: u64,
     loudest: f64,
 }
 
@@ -92,6 +98,7 @@ impl Monitor {
     pub fn new(timeline: Timeline, style: Style) -> Self {
         Self {
             timeline,
+            meter: None,
             style,
             start: None,
             is_announced: false,
@@ -110,6 +117,17 @@ impl Monitor {
         }
     }
 
+    /// Shows the levels too.
+    pub fn with_levels(mut self, meter: Meter) -> Self {
+        self.meter = Some(meter);
+        self
+    }
+
+    /// Whether it plays sounds, and not a pattern.
+    fn has_sounds(&self) -> bool {
+        self.start.as_ref().is_some_and(|s| s.sounds.is_some())
+    }
+
     /// Takes in what the player told at `now`.
     pub fn hear(&mut self, line: Line, now: u64) {
         self.is_fresh = true;
@@ -125,11 +143,11 @@ impl Monitor {
                 let clipping = &mut self.clipping;
                 clipping.over_db = Some(over_db);
                 clipping.is_in_this_bar = true;
-                clipping.bars += 1;
+                clipping.count += 1;
                 clipping.loudest = clipping.loudest.max(over_db);
             }
             // A new pattern is only there once it is heard.
-            Line::Reload(reload) if reload.change == Change::Structural => {}
+            Line::Reload(reload) if reload.change == Change::Structural && !self.has_sounds() => {}
             Line::Reload(_) => self.reloaded = Some(now),
             Line::Warning(warning) => self.say(&warning.to_string()),
             Line::Error {
@@ -145,8 +163,10 @@ impl Monitor {
                 self.say(&format!("{text}aion: {message}"));
             }
             Line::Stop { .. } => self.is_over = true,
-            // Only a pattern gets a monitor.
-            Line::Sound(_) => {}
+            Line::Sound(sound) => {
+                self.clipping.over_db = None;
+                self.say(&crate::show_sound(&sound));
+            }
         }
     }
 
@@ -275,6 +295,18 @@ impl Monitor {
         let Some(start) = &self.start else {
             return Vec::new();
         };
+        let levels = self.meter.as_ref().and_then(|meter| meter.look(now));
+        let reloaded = !self.notice_left(now).is_zero();
+        if self.has_sounds() {
+            let view = Audition {
+                trace: levels.as_ref(),
+                muted: start.silent,
+                reloaded,
+                clipping: self.clipping.over_db,
+                failure: moment.failure.as_ref(),
+            };
+            return audition(&view, size, self.style);
+        }
         let heard = moment.heard.as_ref().map(|(bar, _)| &*bar.pattern);
         let Some(pattern) = heard.or(start.pattern.as_ref()) else {
             return Vec::new();
@@ -292,9 +324,10 @@ impl Monitor {
             muted: start.silent,
             keys: self.keys.is_some(),
             pending: moment.pending,
-            reloaded: !self.notice_left(now).is_zero(),
+            reloaded,
             clipping: self.clipping.over_db,
             failure: moment.failure.as_ref(),
+            mix: levels.as_ref(),
         };
         frame(&view, size, self.style)
     }
@@ -307,10 +340,11 @@ impl Monitor {
         if let Some(At { cycle, bar, .. }) = self.heard {
             text += &format!(" in loop {cycle}, bar {bar}");
         }
-        let Clipping { bars, loudest, .. } = self.clipping;
-        if bars > 0 {
-            let plural = if bars == 1 { "" } else { "s" };
-            text += &format!("; clipped in {bars} bar{plural}, up to {loudest:.1} dB too loud");
+        let Clipping { count, loudest, .. } = self.clipping;
+        if count > 0 {
+            let unit = if self.has_sounds() { "sound" } else { "bar" };
+            let plural = if count == 1 { "" } else { "s" };
+            text += &format!("; clipped in {count} {unit}{plural}, up to {loudest:.1} dB too loud");
         }
         Text::new(UNCUT, self.style).clean(&text)
     }
@@ -331,8 +365,10 @@ impl Monitor {
         if let Some(next) = moment.next {
             wait = wait.min(between(now, next));
         }
-        // Nothing tells when the player follows a request.
-        if (moment.phase == Phase::Paused) != moment.pause_wanted {
+        // Nothing tells when the player follows a request, or when there is another
+        // level.
+        let is_measured = self.meter.as_ref().is_some_and(Meter::is_live);
+        if (moment.phase == Phase::Paused) != moment.pause_wanted || is_measured {
             wait = wait.min(FRAME);
         }
         let notice = self.notice_left(now);

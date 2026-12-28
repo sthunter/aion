@@ -534,13 +534,19 @@ fn a_terminal_shows_one_grid_that_follows_saves_and_goes_away() {
     }
     assert_clean(&library, 1);
 
-    // A sound has no grid.
+    // A sound has a trace, and no grid.
     let mut aion = terminal(&library, &config, &["--sound", "low"]);
     let mut output = String::new();
     read_until(&mut aion, &mut output, "low: tone { freq: 50 }, seed 7");
+    read_until(&mut aion, &mut output, " 2 s");
     stop_in_terminal(&mut aion, &mut output);
-    assert!(output.ends_with("stopped\n"), "{output:?}");
-    assert!(!output.contains('\x1b'), "{output:?}");
+    assert!(
+        output.trim_end().ends_with("\rstopped main.js"),
+        "{output:?}"
+    );
+    for absent in ["BPM", "Space", "Mix", "\x1b[?"] {
+        assert!(!output.contains(absent), "{absent:?}: {output}");
+    }
 }
 
 /// Nobody reads what the terminal shows, until its buffers are full and `aion`

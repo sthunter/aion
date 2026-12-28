@@ -20,7 +20,6 @@ use aion_engine::pattern::Params;
 use aion_engine::play::{self, Change, Line, Playback, Reason, Reload, Request, Start};
 use aion_engine::report::{Envelope, Error};
 use aion_engine::supercollider::SearchEnv;
-use aion_engine::timeline::Transport;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -43,14 +42,17 @@ const PLAY_HELP: &str = "\
 Output:
   In a terminal, a pattern shows as a small grid that follows what plays, with
   errors above it. Space pauses it and goes on from the same step. The grid
-  shows Aion's own clock, and an output with a delay is heard later.
+  shows Aion's own clock, and an output with a delay is heard later. Below it,
+  `Mix` shows how loud Aion's own sounds were in the last two seconds. With
+  --sound, a single sound shows how loud it was from its start on, and reads no
+  keys.
 
   --json prints one JSON object per line, and comes before all else. --plain
   asks for an ordinary line log, in a terminal too. You get one as well with
-  --sound, when TERM is unset, `dumb` or `unknown`, and unless stdin and stdout
-  are both a terminal that runs aion in the foreground and gives it the keys. A
-  line log reads no input and has no terminal control codes. Ctrl-C stops
-  playing.
+  --once, with a batch, when TERM is unset, `dumb` or `unknown`, and unless
+  stdin and stdout are both a terminal that runs aion in the foreground and
+  gives it the keys. A line log reads no input and has no terminal control
+  codes. Ctrl-C stops playing.
 
 For programs and coding agents:
   Start with `aion check --json`. To hear nothing and audition one sound, which
@@ -374,7 +376,7 @@ fn library_root() -> Result<PathBuf, Error> {
 fn run_playback(wanted: Wanted, request: &Request) -> ExitCode {
     let prepared =
         library_root().and_then(|root| play::prepare(&root, &SearchEnv::from_process(), request));
-    let (playback, warnings) = match prepared {
+    let (mut playback, warnings) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             print_line(wanted.json, &error.into());
@@ -388,8 +390,12 @@ fn run_playback(wanted: Wanted, request: &Request) -> ExitCode {
     let stop = Arc::new(AtomicBool::new(false));
     signals::stop_on_signal(&stop);
     let mut keyboard = None;
-    if presentation == (Presentation::Monitor { keys: true }) {
-        keyboard = Keyboard::acquire();
+    if let Presentation::Monitor { keys } = presentation {
+        keyboard = if keys {
+            Keyboard::acquire()
+        } else {
+            Keyboard::unread()
+        };
         if keyboard.is_none() {
             presentation = Presentation::Plain;
         }
@@ -407,12 +413,13 @@ fn run_playback(wanted: Wanted, request: &Request) -> ExitCode {
         print_line(json, &Line::Warning(warning));
     }
 
-    let (reason, printed) = match (keyboard, playback.transport()) {
-        (Some(keyboard), Some(transport)) => {
+    let (reason, printed) = match keyboard {
+        Some(keyboard) => {
             let style = Style::from_env(theme, |name| std::env::var_os(name));
-            play_and_draw(playback, &stop, style, &keyboard, &transport)
+            let monitor = Monitor::new(playback.timeline(), style).with_levels(playback.meter());
+            play_and_draw(playback, &stop, monitor, &keyboard)
         }
-        _ => play_and_print(playback, &stop, json),
+        None => play_and_print(playback, &stop, json),
     };
     if printed && reason != Reason::Failed {
         ExitCode::SUCCESS
@@ -439,22 +446,23 @@ fn play_and_print(playback: Playback, stop: &Arc<AtomicBool>, json: bool) -> (Re
     })
 }
 
-/// Like [`play_and_print`], but shows a grid in the terminal. Yet another thread
-/// takes in the lines, so that none pile up while the terminal is slow, and one
-/// more takes in the keys.
+/// Like [`play_and_print`], but shows a grid or a trace in the terminal. Yet
+/// another thread takes in the lines, so that none pile up while the terminal is
+/// slow, and one more takes in the keys and follows Ctrl-Z.
 fn play_and_draw(
     playback: Playback,
     stop: &Arc<AtomicBool>,
-    style: Style,
+    monitor: Monitor,
     keyboard: &Keyboard,
-    transport: &Transport,
 ) -> (Reason, bool) {
-    let desk = Desk::new(Monitor::new(playback.timeline(), style), osc::now);
-    desk.show(Some(transport.clone()));
+    let desk = Desk::new(monitor, osc::now);
+    // There is none for a sound.
+    let transport = playback.transport();
+    desk.show(transport.clone());
     let (sender, lines) = mpsc::channel();
     std::thread::scope(|scope| {
         let _watched = keyboard.watched();
-        scope.spawn(|| keyboard.watch(&desk, transport, stop));
+        scope.spawn(|| keyboard.watch(&desk, transport.as_ref(), stop));
         let player = scope.spawn(move || playback.run(stop.clone(), &sender));
         scope.spawn(|| desk.listen(lines));
         let printed = desk.draw(&mut std::io::stdout(), presentation::size);
