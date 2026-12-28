@@ -71,18 +71,45 @@ relay.js    126 BPM    swing 54%    bar 1/4    loop 3
                     ^
 01 kick   ■··· ■··· ■··· ■···
 02 snare  ···· ■··· ···· ■···
-Playing   Ctrl-C stop
+Playing   Space pause    Ctrl-C stop
 ```
 
-The caret is where Aion's clock is, so an output with a long delay, such as
-AirPlay, is heard later than it is shown. After you save new steps, it says
+| Key | What it does |
+| --- | --- |
+| Space | Pause, and go on from the same step |
+| Ctrl-C | Stop |
+| Ctrl-Z | Suspend `aion`, as with any program; `fg` brings it back |
+
+Keys work without Enter, and only while `aion` runs in the foreground. Aion sends
+what it plays a little ahead, so a pause begins a fraction of a second later, at
+the next step that nothing was sent for. Until then it says `Pausing`, and then
+`Paused`. You can save while it is paused: new parameters are heard when it goes
+on, and new steps then start at bar 1.
+
+Ctrl-Z stops `aion` but not what is sounding. A synth voice or MIDI note that is
+held at that moment goes on until `fg`, and a MIDI device gets no Stop. To avoid
+that, press Space first, and Ctrl-Z once it says `Paused`. With a positive
+`midi_offset_ms`, wait that much longer, as MIDI notes and Stop are sent later by
+that.
+
+The caret and the state show where Aion's own clock is, and that is also what
+Space acts on. What you hear comes later, by the delay of the output. That is
+little for built-in speakers, but AirPlay or Bluetooth can go on sounding for a
+moment after it says `Paused`, and be as late when it goes on. Aion does not know
+that delay and does not make up for it. After you save new steps, it says
 `Reload pending` and keeps the old ones until the bar in which the new ones
 start. After a mistake, the full message is printed above the grid, and a line
 below it says what is wrong until that is mended. Ctrl-C takes the grid away and
 leaves the messages and one line about the end.
 
 It is an ordinary part of the terminal's text: you can scroll back, and a slow
-terminal skips frames without holding up the beat.
+terminal skips frames without holding up the beat. While it shows, the terminal
+does not show what you type. Aion puts its settings back when it ends or is
+suspended, also after an error. Only a program that is killed with `kill -9` or
+crashes cannot do that; `stty sane` then does.
+
+If Aion cannot read keys from the terminal, you get the line log that `--plain`
+asks for, with Ctrl-C and without Space.
 
 ### Colors
 
@@ -139,7 +166,8 @@ in that:
 - Otherwise `--plain` gives an ordinary line log, in a terminal too. You get one
   as well with `--sound`, when `TERM` is unset, `dumb` or `unknown`, and unless
   stdin and stdout are both a terminal that runs `aion` in the foreground.
-- Otherwise a pattern shows as a grid.
+- Otherwise a pattern shows as a grid, and Space pauses it. If keys cannot be
+  read from the terminal, you get the line log.
 - A line log and the JSON lines read no input, leave the terminal as it was and
   have no terminal control codes.
 
@@ -155,7 +183,8 @@ Ctrl-C or `SIGTERM`. `AION_SILENT` only mutes the audio: the audio device is
 still opened, and MIDI notes, clock, start and stop are still sent. To check a
 pattern without any device, use `aion check` or
 `aion export <file.js> --pattern`. `--json` is no permission to trigger external
-hardware.
+hardware. Only the grid can be paused, so a program stops a pattern and starts it
+again.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -218,10 +247,10 @@ If the Digitakt is heard before or after Aion's sounds, set `midi_offset_ms` in
 `aion.json`, from -200 to 200. A positive number sends all MIDI later, and a
 negative one sends it earlier. Start `aion play` again after changing it.
 
-When a pattern is paused, Aion ends its notes, sends MIDI Stop and then no more
-clock. When the same pattern goes on, Aion sends Continue and the clock pulse
-that comes next. It sends Start only for a pattern that plays from its beginning,
-such as one that you saved during the pause. So a sequencer that follows Aion
-has to honor Continue to go on from its own position. One that takes it for
-Start, or ignores it, is out of step from then on. MIDI devices do not answer
-these messages, so Aion cannot tell whether one was followed.
+When a pattern is paused with Space, Aion ends its notes, sends MIDI Stop and
+then no more clock. When the same pattern goes on, Aion sends Continue and the
+clock pulse that comes next. It sends Start only for a pattern that plays from
+its beginning, such as one that you saved during the pause. So a sequencer that
+follows Aion has to honor Continue to go on from its own position. One that takes
+it for Start, or ignores it, is out of step from then on. MIDI devices do not
+answer these messages, so Aion cannot tell whether one was followed.

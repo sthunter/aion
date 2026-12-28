@@ -6,7 +6,7 @@ use aion_engine::check::InspectedPattern;
 use aion_engine::diagnostic::Diagnostic;
 use aion_engine::osc::{self, after};
 use aion_engine::play::{LOOKAHEAD, Reason, Reload};
-use aion_engine::timeline::Bar;
+use aion_engine::timeline::{Bar, Transport};
 
 use super::super::tests::{ASCII, groove, start, synth};
 use super::*;
@@ -493,6 +493,8 @@ fn a_pause_shows_the_step_that_comes_next() {
     fake.bar(&old, 0.0, (1, 1), 0);
     fake.go(260.0);
     fake.screen.assert_shows("Playing");
+    let transport = Transport::new(fake.timeline.clone());
+    transport.pause();
     fake.timeline.hold(bar(&old, 0.0, 0), 3);
     fake.go(400.0);
     fake.screen.assert_shows("Paused");
@@ -510,6 +512,7 @@ fn a_pause_shows_the_step_that_comes_next() {
     fake.screen.assert_hides("Reloaded");
     assert_eq!(fake.screen.caret(), Some(column(0)));
 
+    transport.resume();
     fake.timeline.resume(bar(&new, 5000.0, 1), 0, at(4900.0));
     fake.bar(&new, 5000.0, (1, 1), 1);
     fake.go(5001.0);
@@ -540,6 +543,7 @@ fn stopping_while_paused_names_the_bar_that_was_played() {
         let mut fake = Fake::new(&old);
         fake.bar(&old, 4000.0, (3, 1), 0);
         fake.go(5900.0);
+        Transport::new(fake.timeline.clone()).pause();
         fake.timeline.hold(held, 0);
         fake.go(6010.0);
         fake.screen.assert_shows("Paused");
@@ -559,6 +563,7 @@ fn stopping_while_paused_names_the_bar_that_was_played() {
             at: at(8000.0),
             ..held
         };
+        Transport::new(fake.timeline.clone()).resume();
         fake.timeline.resume(moved.clone(), 0, at(7900.0));
         fake.timeline.add(moved, at(7900.0));
         fake.go(7950.0);
@@ -753,14 +758,219 @@ fn a_block_that_gets_shorter_leaves_nothing_behind_and_nothing_else_changes() {
     fake.screen.assert_hides("Playing");
 }
 
+/// Whenever it is pressed, and whatever the player does meanwhile.
 #[test]
-fn space_is_not_offered_before_it_works() {
+fn space_shows_within_50_ms_what_was_asked_for() {
+    // Steps of 125 ms, of 21 ms, and of 5 s.
+    for bpm in [120.0, 700.0, 3.0] {
+        let pattern = InspectedPattern {
+            bpm,
+            ..slow(50.0, "x...")
+        };
+        let held = Bar {
+            at: at(0.0),
+            cycle: 1,
+            bar: 1,
+            revision: 0,
+            pattern: Arc::new(pattern.clone()),
+        };
+        // From the frame before it.
+        for delay in [0.0, 0.1, 5.0, 20.0, 33.0, 34.0, 60.0, 99.0] {
+            let mut fake = Fake::new(&pattern);
+            let transport = Transport::new(fake.timeline.clone());
+            fake.monitor.show(Some(transport));
+            fake.bar(&pattern, 0.0, (1, 1), 0);
+            fake.go(0.0);
+            fake.screen
+                .assert_shows("Playing   Space pause    Ctrl-C stop");
+
+            // As [`Desk`] does it, which looks again when a key was pressed.
+            let wait = |fake: &Fake| fake.monitor.wait(fake.time()).as_secs_f64() * 1000.0;
+            let see = |fake: &mut Fake, shown: &str| {
+                let since = fake.now;
+                loop {
+                    fake.go(fake.now);
+                    let late = fake.now - since;
+                    assert!(late <= 50.0, "{shown:?} after {late} ms at {bpm} BPM");
+                    if fake.screen.text().iter().any(|line| line == shown) {
+                        break;
+                    }
+                    fake.now += wait(fake).max(0.01);
+                }
+            };
+            let go_on = |fake: &mut Fake, milliseconds: f64| {
+                let end = fake.now + milliseconds;
+                while fake.now < end {
+                    fake.go(fake.now);
+                    fake.now = (fake.now + wait(fake).max(0.01)).min(end);
+                }
+            };
+            let press = |fake: &mut Fake, shown: &str| {
+                go_on(fake, delay);
+                fake.monitor.press_space();
+                see(fake, shown);
+            };
+
+            press(&mut fake, "Pausing   Space resume    Ctrl-C stop");
+            // Taken back, and asked for again.
+            press(&mut fake, "Playing   Space pause    Ctrl-C stop");
+            press(&mut fake, "Pausing   Space resume    Ctrl-C stop");
+            // However long the player takes, it is not paused before it says so.
+            go_on(&mut fake, 500.0);
+            fake.screen
+                .assert_shows("Pausing   Space resume    Ctrl-C stop");
+            fake.timeline.hold(held.clone(), 3);
+            go_on(&mut fake, 0.1);
+            see(&mut fake, "Paused    Space resume    Ctrl-C stop");
+            // Nor does it play before that.
+            go_on(&mut fake, 3000.0);
+            press(&mut fake, "Resuming  Space pause    Ctrl-C stop");
+            press(&mut fake, "Paused    Space resume    Ctrl-C stop");
+            press(&mut fake, "Resuming  Space pause    Ctrl-C stop");
+            go_on(&mut fake, 500.0);
+            fake.screen
+                .assert_shows("Resuming  Space pause    Ctrl-C stop");
+            let time = fake.time();
+            fake.timeline.resume(held.clone(), 3, time);
+            see(&mut fake, "Playing   Space pause    Ctrl-C stop");
+        }
+    }
+}
+
+#[test]
+fn space_does_nothing_where_it_is_not_offered() {
     let pattern = groove();
     let mut fake = Fake::new(&pattern);
+    let press = |fake: &mut Fake| {
+        fake.monitor.press_space();
+        fake.timeline.look(at(0.0)).pause_wanted
+    };
     fake.bar(&pattern, 0.0, (1, 1), 0);
     fake.go(0.0);
-    fake.screen.assert_shows("Ctrl-C stop");
-    fake.screen.assert_hides("Space");
+    fake.screen.assert_shows("Playing   Ctrl-C stop");
+    assert!(!press(&mut fake));
+    let keys = || Some(Transport::new(fake.timeline.clone()));
+    let (keys, again) = (keys(), keys());
+    fake.monitor.show(keys);
+    fake.monitor.hide(false);
+    assert!(!press(&mut fake));
+    fake.monitor.show(again);
+    fake.go(40.0);
+    fake.screen
+        .assert_shows("Playing   Space pause    Ctrl-C stop");
+    assert!(press(&mut fake));
+    assert!(!press(&mut fake));
+    // Before audio runs, and after the end.
+    fake.monitor.start = None;
+    assert!(!press(&mut fake));
+    fake.monitor.start = Some(start());
+    fake.hear(Line::Stop {
+        reason: Reason::Interrupted,
+    });
+    assert!(!press(&mut fake));
+}
+
+#[test]
+fn while_another_program_has_the_terminal_nothing_is_printed() {
+    let pattern = slow(50.0, "x...");
+    let mut fake = Fake::new(&pattern);
+    fake.bar(&pattern, 0.0, (1, 1), 0);
+    fake.bar(&pattern, 2000.0, (2, 1), 0);
+    fake.go(0.0);
+    let before = fake.screen.text()[..4].to_vec();
+
+    // Suspended. It does not wait for the next frame.
+    fake.monitor.hide(false);
+    assert_eq!(fake.monitor.wait(at(1.0)), Duration::ZERO);
+    assert!(fake.go(1.0));
+    assert_eq!(fake.screen.text(), before);
+    fake.screen.print("$ ls\r\nrelay.js\r\n$ fg\r\n");
+    let mut shell = fake.screen.text();
+    fake.hear(Line::Warning(Diagnostic::warning("first")));
+    assert!(!fake.go(300.0));
+    // And it does not keep looking.
+    assert_eq!(fake.monitor.wait(at(300.0)), POLL);
+
+    // What was told meanwhile comes once it is back.
+    fake.monitor.show(None);
+    assert!(fake.go(510.0));
+    shell.push("warning: first".to_owned());
+    let text = fake.screen.text();
+    assert_eq!(text[..shell.len()], shell);
+    assert_eq!(text[shell.len()..], frame_now(&fake));
+
+    // Stopped without a warning, so the block stays where it is.
+    fake.monitor.hide(true);
+    assert!(!fake.go(600.0));
+    let mut shell = fake.screen.text();
+    fake.screen.print(&"\r\n".repeat(frame_now(&fake).len()));
+    fake.screen.print("$ fg\r\n");
+    shell.push("$ fg".to_owned());
+    fake.monitor.show(None);
+    assert!(fake.go(700.0));
+    let text = fake.screen.text();
+    assert_eq!(text[..shell.len()], shell);
+    assert_eq!(text[shell.len()..], frame_now(&fake));
+
+    // The same place, but nobody knows what is there now.
+    fake.monitor.show(None);
+    assert!(fake.go(740.0));
+    assert_eq!(fake.screen.text(), text);
+
+    // The end is told in any case.
+    fake.monitor.hide(false);
+    fake.go(900.0);
+    fake.hear(Line::Stop {
+        reason: Reason::Interrupted,
+    });
+    assert!(fake.go(901.0));
+    shell.push("stopped relay.js in loop 1, bar 1".to_owned());
+    assert_eq!(fake.screen.text(), shell);
+}
+
+/// Whoever hides the block hands the terminal over next.
+#[test]
+fn hiding_waits_until_the_block_is_gone_unless_the_terminal_is_stuck() {
+    let pattern = slow(50.0, "x...");
+    for is_stuck in [false, true] {
+        let desk = Desk::new(Monitor::new(Timeline::default(), *ASCII), osc::now);
+        let (sender, lines) = mpsc::channel();
+        let (go_on, gate) = mpsc::channel::<()>();
+        let began = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut terminal = Stalled {
+            is_stuck: began.clone(),
+            go_on: gate,
+            writes: writes.clone(),
+        };
+        // The terminal takes everything as soon as this is gone.
+        let go_on = is_stuck.then_some(go_on);
+        std::thread::scope(|scope| {
+            scope.spawn(|| desk.listen(lines));
+            scope.spawn(|| desk.draw(&mut terminal, || WIDE));
+            sender
+                .send(Line::Start(Start {
+                    pattern: Some(pattern.clone()),
+                    ..start()
+                }))
+                .unwrap();
+            while !began.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let asked = Instant::now();
+            desk.hide(true);
+            if is_stuck {
+                assert!(asked.elapsed() >= GIVE_WAY);
+                assert!(writes.lock().unwrap().is_empty());
+            } else {
+                assert!(asked.elapsed() < GIVE_WAY);
+                let writes = writes.lock().unwrap();
+                assert!(!writes.last().unwrap().contains("BPM"), "{writes:?}");
+            }
+            assert!(asked.elapsed() < 5 * GIVE_WAY);
+            drop((go_on, sender));
+        });
+    }
 }
 
 #[test]

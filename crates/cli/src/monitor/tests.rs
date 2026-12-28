@@ -110,7 +110,7 @@ fn view(pattern: &InspectedPattern) -> View<'_> {
             bar: 1,
             step: 8,
         }),
-        paused: false,
+        state: State::Playing,
         muted: false,
         keys: true,
         pending: false,
@@ -185,7 +185,7 @@ Playing   Space pause    Ctrl-C stop";
 fn paused_and_muted() {
     let groove = groove();
     let view = View {
-        paused: true,
+        state: State::Paused,
         muted: true,
         ..view(&groove)
     };
@@ -195,12 +195,31 @@ fn paused_and_muted() {
     }
     assert_frame(&view, TINY, *UNICODE, "Paused  muted  bar 1/4  step 9");
     let playing = View {
-        paused: false,
+        state: State::Playing,
         keys: false,
         ..view
     };
     let lines = frame(&playing, LARGE, *UNICODE);
     assert_eq!(lines.last().unwrap(), "Playing   Muted    Ctrl-C stop");
+}
+
+#[test]
+fn a_request_shows_apart_from_what_the_player_has_done() {
+    let groove = groove();
+    for (state, footer) in [
+        (State::Playing, "Playing   Space pause    Ctrl-C stop"),
+        (State::Pausing, "Pausing   Space resume    Ctrl-C stop"),
+        (State::Paused, "Paused    Space resume    Ctrl-C stop"),
+        (State::Resuming, "Resuming  Space pause    Ctrl-C stop"),
+    ] {
+        let view = View {
+            state,
+            ..view(&groove)
+        };
+        assert_eq!(frame(&view, LARGE, *UNICODE).last().unwrap(), footer);
+        let line = format!("{}  bar 1/4  step 9", state.name());
+        assert!(frame(&view, TINY, *UNICODE)[0].starts_with(&line));
+    }
 }
 
 #[test]
@@ -228,7 +247,7 @@ Reload pending  starts at the next bar";
         "Reload pending  starts at the next bar"
     );
     let paused = View {
-        paused: true,
+        state: State::Paused,
         ..view
     };
     assert_eq!(
@@ -293,7 +312,7 @@ fn muted_and_failed_still_fit_the_smallest_line() {
     let groove = groove();
     let failure = failure();
     let view = View {
-        paused: true,
+        state: State::Paused,
         muted: true,
         pending: true,
         clipping: Some(1.0),

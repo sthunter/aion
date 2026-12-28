@@ -6,67 +6,19 @@
 //! tracks, which has no voices to hear, is also played with `AION_SILENT=0`.
 
 mod common;
+#[path = "common/library.rs"]
+mod library;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use aion_engine::supercollider::{SearchEnv, resolve};
+use library::{PATTERN, TONE, assert_clean, is_running, library, pids};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-const TONE: &str = r#"SynthDef(\tone, { |out = 0, amp = 0.2, seed = 0, voice = 0, gate = 1, freq = 440|
-	var sig = SinOsc.ar(freq, 0, amp) * EnvGen.ar(Env.perc(0.001, 0.1), doneAction: 2);
-	RandID.ir(voice);
-	RandSeed.ir(1, seed);
-	Out.ar(out, sig * EnvGen.ar(Env.asr(0, 1, 0.005), gate, doneAction: 2) ! 2);
-}, metadata: (specs: (freq: [20, 2000, \exp, 0, 440, "Hz"])))
-"#;
-
-/// Half a second in each bar.
-const PATTERN: &str = r#"
-export const low = sound("tone", { freq: 50 }, { seed: 7 })
-export const set = [100, 200].map((freq) => sound("tone", { freq }))
-export default pattern({ bpm: 480, bars: 2 }, [low.play("x... x..x")])
-"#;
-
-/// A library whose `scsynth` notes its process ID in the file `pids`.
-fn library(js: &str) -> TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
-    for name in ["engines", "stand-ins", "temporary"] {
-        fs::create_dir(dir.path().join(name)).unwrap();
-    }
-    write(
-        "aion.json",
-        r#"{"sc_version": "3.14.1", "sc_path": "stand-ins"}"#,
-    );
-    write("engines/tone.scd", TONE);
-    write("main.js", js);
-    let real = resolve(None, &SearchEnv::from_process()).expect("SuperCollider is installed");
-    let pids = dir.path().join("pids").display().to_string();
-    let note = format!("[ \"$1\" = -v ] || echo $$ >> '{pids}'");
-    for (name, note, real) in [
-        ("sclang", "", real.sclang),
-        ("scsynth", &note, real.scsynth),
-    ] {
-        let script = format!("#!/bin/sh\n{note}\nexec '{}' \"$@\"\n", real.display());
-        let path = dir.path().join("stand-ins").join(name);
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    dir
-}
-
-/// The process IDs of every `scsynth` that ran.
-fn pids(library: &TempDir) -> Vec<u32> {
-    let text = fs::read_to_string(library.path().join("pids")).unwrap_or_default();
-    text.lines().map(|line| line.parse().unwrap()).collect()
-}
 
 fn command(library: &TempDir, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_aion"));
@@ -198,25 +150,6 @@ impl Drop for Playing {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-fn is_running(pid: u32) -> bool {
-    let mut kill = Command::new("/bin/sh");
-    kill.args(["-c", "kill -0 \"$0\" 2>/dev/null", &pid.to_string()]);
-    kill.status().unwrap().success()
-}
-
-/// Nothing is left of an `aion play` that ended.
-#[track_caller]
-fn assert_clean(library: &TempDir, count: usize) {
-    let pids = pids(library);
-    assert_eq!(pids.len(), count);
-    for pid in pids {
-        assert!(!is_running(pid), "scsynth {pid} is still running");
-    }
-    let left = fs::read_dir(library.path().join("temporary")).unwrap();
-    let left: Vec<_> = left.map(|entry| entry.unwrap().path()).collect();
-    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
@@ -594,8 +527,9 @@ fn a_terminal_shows_one_grid_that_follows_saves_and_goes_away() {
     let full = "aion: could not evaluate main.js; what played before goes on";
     assert_eq!(output.matches(full).count(), 1, "{output}");
     assert_eq!(output.matches("main.js:1: error: ").count(), 1, "{output}");
-    // No line log, no modes of the terminal, and nothing that does not work yet.
-    for absent in ["cycle ", "\x1b[?", "Space"] {
+    assert!(output.contains("Space pause    Ctrl-C stop"), "{output}");
+    // No line log, and no modes of the terminal.
+    for absent in ["cycle ", "\x1b[?"] {
         assert!(!output.contains(absent), "{absent:?}: {output}");
     }
     assert_clean(&library, 1);

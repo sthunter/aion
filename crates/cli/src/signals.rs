@@ -1,7 +1,10 @@
-//! Stopping in an orderly way on Ctrl-C.
+//! Stopping in an orderly way on Ctrl-C, and leaving the terminal in order on
+//! Ctrl-Z and Ctrl-\.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+use crate::keyboard::{self, Moment};
 
 static STOP: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
@@ -16,7 +19,33 @@ const PATIENCE_NANOS: u64 = 1_000_000_000;
 
 const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
+const SIGQUIT: i32 = 3;
 const SIGTERM: i32 = 15;
+const SIGTSTP: i32 = 18;
+const SIGCONT: i32 = 19;
+const SIGTTIN: i32 = 21;
+const SIGTTOU: i32 = 22;
+
+/// What must not interrupt a thread while it changes the settings of the terminal,
+/// as a `sigset_t`: the signals whose handlers give them back, and the one for
+/// changing them in the background.
+pub const HELD_BACK: u32 = set_of(SIGHUP)
+    | set_of(SIGINT)
+    | set_of(SIGQUIT)
+    | set_of(SIGTERM)
+    | set_of(SIGTSTP)
+    | set_of(SIGTTOU);
+
+/// The signal for reading from a terminal in the background.
+pub const BACKGROUND_READ: u32 = set_of(SIGTTIN);
+
+const fn set_of(signal: i32) -> u32 {
+    1 << (signal - 1)
+}
+
+/// What a signal does if there is no handler, and nothing.
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
 
 const CLOCK_MONOTONIC: i32 = 6;
 
@@ -28,22 +57,150 @@ struct Timespec {
 
 // From the C library, which the standard library already links.
 unsafe extern "C" {
-    fn signal(signal: i32, handler: extern "C" fn(i32)) -> usize;
+    fn signal(signal: i32, handler: usize) -> usize;
+    fn raise(signal: i32) -> i32;
+    fn __error() -> *mut i32;
     fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
     fn _exit(status: i32) -> !;
 }
 
 /// Sets `stop` when the user presses Ctrl-C, closes the terminal, or asks the
 /// process to end. A signal that comes more than a second after the first one
-/// ends the process at once, which takes `scsynth` with it.
+/// ends the process at once, which takes `scsynth` with it. Only the terminal is
+/// given back before.
 pub fn stop_on_signal(stop: &Arc<AtomicBool>) {
     if STOP.set(stop.clone()).is_err() {
         return;
     }
     for number in [SIGHUP, SIGINT, SIGTERM] {
         // SAFETY: the handler only does what a signal handler may do.
-        unsafe { signal(number, on_signal) };
+        unsafe { install(number, on_signal) };
     }
+}
+
+/// Returns what was there before.
+///
+/// # Safety
+///
+/// `handler` may only do what a signal handler may do.
+unsafe fn install(number: i32, handler: extern "C" fn(i32)) -> usize {
+    // SAFETY: the caller sees to it.
+    unsafe { signal(number, handler as usize) }
+}
+
+/// Keeps the error code of the C library as it was, for the code that a handler
+/// interrupts.
+fn keep_error(action: impl FnOnce()) {
+    // SAFETY: it points to a number that belongs to this thread.
+    let error = unsafe { *__error() };
+    action();
+    // SAFETY: as above.
+    unsafe { *__error() = error };
+}
+
+/// Whether Ctrl-Z was pressed and has not been followed yet.
+static IS_SUSPENSION_DUE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the process went on after it was stopped, in whatever way.
+static WAS_CONTINUED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_suspension_due() -> bool {
+    IS_SUSPENSION_DUE.swap(false, Ordering::Relaxed)
+}
+
+pub fn was_continued() -> bool {
+    WAS_CONTINUED.swap(false, Ordering::Relaxed)
+}
+
+/// While this exists, Ctrl-Z and Ctrl-\ give the terminal back at once. Ctrl-Z
+/// then waits for [`is_suspension_due`] and [`suspend`].
+pub struct JobControl {
+    before: [(i32, usize); 3],
+}
+
+impl JobControl {
+    pub fn take() -> Self {
+        let handlers: [(i32, extern "C" fn(i32)); 3] = [
+            (SIGQUIT, on_quit),
+            (SIGTSTP, on_suspend),
+            (SIGCONT, on_continue),
+        ];
+        let before = handlers.map(|(number, handler)| {
+            // SAFETY: the handlers only do what a signal handler may do.
+            let before = unsafe { install(number, handler) };
+            if before == SIG_IGN {
+                // Whoever started this process wants it so.
+                // SAFETY: this is no handler.
+                unsafe { signal(number, SIG_IGN) };
+            }
+            (number, before)
+        });
+        Self { before }
+    }
+}
+
+impl Drop for JobControl {
+    fn drop(&mut self) {
+        for (number, before) in self.before {
+            // SAFETY: this is what was there before.
+            unsafe { signal(number, before) };
+        }
+        if is_suspension_due() {
+            // The keyboard gave the terminal back before it dropped this.
+            // SAFETY: it only sends a signal.
+            unsafe { raise(SIGTSTP) };
+        }
+    }
+}
+
+/// Stops this process as Ctrl-Z does without a handler, and returns when it goes
+/// on. That is at once if no shell is there to let it go on.
+pub fn suspend() {
+    keyboard::reach(Moment::Leaving);
+    // The handler may have run before the settings of the terminal were changed.
+    // Only this thread changes them while it watches the keyboard, so they stay as
+    // they are now. This comes first, as from the next line on, Ctrl-Z stops the
+    // process at once.
+    keyboard::give_back();
+    // SAFETY: this is no handler.
+    unsafe { signal(SIGTSTP, SIG_DFL) };
+    // Pressed again until here, it asked for this same stop. It is never dropped
+    // later, as after the stop it asks for another one.
+    IS_SUSPENSION_DUE.store(false, Ordering::Relaxed);
+    // SAFETY: it only sends a signal.
+    unsafe { raise(SIGTSTP) };
+    keyboard::reach(Moment::Continued);
+    // SAFETY: the handler only does what a signal handler may do.
+    unsafe { install(SIGTSTP, on_suspend) };
+}
+
+extern "C" fn on_suspend(_: i32) {
+    keep_error(|| {
+        IS_SUSPENSION_DUE.store(true, Ordering::Relaxed);
+        // Now, as a shell may take over the terminal any moment, if another
+        // process of this job has stopped already.
+        keyboard::give_back();
+        keyboard::wake();
+    });
+}
+
+extern "C" fn on_continue(_: i32) {
+    keep_error(|| {
+        WAS_CONTINUED.store(true, Ordering::Relaxed);
+        keyboard::wake();
+    });
+}
+
+/// Ends the process at once, as the signal does without a handler, but without a
+/// crash report of macOS.
+extern "C" fn on_quit(number: i32) {
+    leave(number);
+}
+
+fn leave(number: i32) -> ! {
+    keyboard::give_back_for_good();
+    // SAFETY: `_exit` may be called from a signal handler.
+    unsafe { _exit(128 + number) };
 }
 
 extern "C" fn on_signal(number: i32) {
@@ -61,10 +218,10 @@ extern "C" fn on_signal(number: i32) {
             if let Some(stop) = STOP.get() {
                 stop.store(true, Ordering::Relaxed);
             }
+            keep_error(keyboard::wake);
         }
         Err(first) if now.saturating_sub(first) > PATIENCE_NANOS => {
-            // SAFETY: `_exit` may be called from a signal handler.
-            unsafe { _exit(128 + number) };
+            leave(number);
         }
         Err(_) => {}
     }

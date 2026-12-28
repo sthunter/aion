@@ -80,6 +80,8 @@ fn help_says_how_programs_should_play() {
 
     let text = stdout(&aion(&["play", "--help"]));
     for part in [
+        "Space pauses it",
+        "Ctrl-C stops",
         "--plain",
         "aion check --json",
         "AION_SILENT=1 aion play patterns/first.js --sound kick --once --json",

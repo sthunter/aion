@@ -69,6 +69,9 @@ pub struct Moment {
     /// While paused, and until playing goes on, the step that comes next.
     pub heard: Option<(Bar, u32)>,
     pub phase: Phase,
+    /// Whether a pause is what was asked for last. If not while paused, the
+    /// player is about to go on.
+    pub pause_wanted: bool,
     /// Whether a saved pattern is still to take over.
     pub pending: bool,
     /// Why the last save is not what plays.
@@ -89,7 +92,8 @@ pub struct Timeline(Arc<Mutex<State>>);
 pub struct Transport(Timeline);
 
 impl Transport {
-    pub(crate) fn new(timeline: Timeline) -> Self {
+    /// Only the player of this timeline looks at it.
+    pub fn new(timeline: Timeline) -> Self {
         Self(timeline)
     }
 
@@ -258,6 +262,7 @@ impl Timeline {
             .is_some_and(|(shown, last)| shown.revision != last.revision);
         Moment {
             phase,
+            pause_wanted: state.is_pause_wanted,
             pending: state.is_waiting || is_replaced,
             failure: state.failure.clone(),
             next: next.filter(|_| !is_late),
@@ -395,8 +400,10 @@ mod tests {
             assert_eq!(moment.next, None);
         }
         // Only the player knows when it goes on.
+        assert!(timeline.look(at(5000)).pause_wanted);
         transport.resume();
         assert_eq!(phase(5000), Phase::Paused);
+        assert!(!timeline.look(at(5000)).pause_wanted);
     }
 
     #[test]

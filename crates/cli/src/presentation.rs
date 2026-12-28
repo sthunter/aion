@@ -19,8 +19,7 @@ pub enum Presentation {
     /// An interactive terminal, where a pattern gets a grid that follows it. A
     /// sound still gets the same lines as with [`Presentation::Plain`].
     Monitor {
-        /// Whether the monitor may read keys, which it does not do yet. It may
-        /// for a pattern only.
+        /// Whether the monitor may read keys. It may for a pattern only.
         keys: bool,
     },
 }
@@ -75,17 +74,28 @@ pub fn size() -> Size {
     }
 }
 
+/// Whether this process is in the foreground of the terminal on stdin, which
+/// then is the one that controls it. A signal handler may call it.
+pub fn is_foreground() -> bool {
+    // SAFETY: both only return a number. `tcgetpgrp` returns -1 if 0 is not the
+    // terminal that controls this process.
+    unsafe { tcgetpgrp(0) == getpgrp() }
+}
+
+/// The same for the terminal on stdout.
+pub fn is_shown_in_foreground() -> bool {
+    // SAFETY: as above.
+    unsafe { tcgetpgrp(1) == getpgrp() }
+}
+
 impl Terminal {
     /// Looks at the terminal without reading from it or changing it.
     pub fn detect() -> Self {
         let stdin = std::io::stdin().is_terminal();
-        // SAFETY: both only return a number. `tcgetpgrp` returns -1 if 0 is not
-        // the terminal that controls this process.
-        let foreground = stdin && unsafe { tcgetpgrp(0) == getpgrp() };
         Self {
             stdin,
             stdout: std::io::stdout().is_terminal(),
-            foreground,
+            foreground: stdin && is_foreground(),
             term: std::env::var_os("TERM"),
         }
     }
