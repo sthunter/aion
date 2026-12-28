@@ -6,10 +6,10 @@
 //! last.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_foundation::runloop::{CFRunLoop, kCFRunLoopDefaultMode};
 use coremidi::{Client, Destination, Destinations, OutputPort, PacketBuffer};
@@ -32,6 +32,15 @@ const START_AHEAD: Duration = Duration::from_millis(1);
 /// How long the port stays open after the last message.
 const LINGER: Duration = Duration::from_millis(20);
 
+/// How long to keep asking CoreMIDI for a client, as it sometimes refuses one for
+/// a moment, and how long to wait before each time. Only threads that do nothing
+/// else ask, as that must not hold up what plays.
+const REFUSED: Duration = Duration::from_secs(3);
+const AGAIN: Duration = Duration::from_millis(100);
+
+/// The code of the error that says to look for a port again later.
+const NOT_READY: &str = "midi_not_ready";
+
 const NOTE_OFF: u8 = 0x80;
 const NOTE_ON: u8 = 0x90;
 const CLOCK: u8 = 0xf8;
@@ -46,7 +55,6 @@ pub struct Port {
 }
 
 fn ports() -> Vec<Port> {
-    keep_up_to_date();
     let ports = Destinations.into_iter().filter_map(|destination| {
         let name = destination.display_name().or_else(|| destination.name())?;
         Some(Port { name, destination })
@@ -56,11 +64,25 @@ fn ports() -> Vec<Port> {
 
 /// The names of the MIDI ports that there are now.
 pub fn port_names() -> Vec<String> {
+    get_ready();
     ports().into_iter().map(|port| port.name).collect()
 }
 
-/// The port with exactly this name.
+/// The port with exactly this name. This does not wait for CoreMIDI: as long as
+/// that has to be asked for the ports, it fails with an error that
+/// [`is_not_ready`] knows.
 pub fn find(name: Option<&str>) -> Result<Port, Error> {
+    let refused = match WATCH.look() {
+        Watching::Asking => {
+            let message = "CoreMIDI has not said yet which MIDI ports there are; try again";
+            return Err(Error::new(NOT_READY, message));
+        }
+        Watching::Refused(status) => format!(
+            "; CoreMIDI refused to keep this list up to date (error {status}), so try again if a \
+             port is missing"
+        ),
+        _ => String::new(),
+    };
     let mut ports = ports();
     let problem = match name {
         Some(name) => match ports.iter().position(|port| port.name == name) {
@@ -83,31 +105,134 @@ pub fn find(name: Option<&str>) -> Result<Port, Error> {
     };
     Err(Error::new(
         "no_midi_port",
-        format!("{problem}; {available}"),
+        format!("{problem}; {available}{refused}"),
     ))
 }
 
+/// Whether [`find`] failed only because CoreMIDI is still being asked.
+pub(crate) fn is_not_ready(error: &Error) -> bool {
+    error.code == NOT_READY
+}
+
+/// Whether CoreMIDI is being asked, so that [`find`] cannot know the ports yet.
+pub(crate) fn is_asking() -> bool {
+    matches!(*WATCH.state(), Watching::Asking)
+}
+
+/// Waits until [`find`] knows the ports, or until CoreMIDI has refused to tell
+/// for [`REFUSED`]. Not for a thread that has anything else to do.
+pub(crate) fn get_ready() {
+    WATCH.get_ready();
+}
+
+/// Asks CoreMIDI for a client, and again for a while if it refuses one. The
+/// error is its last answer. Gives up earlier once nobody wants the client.
+fn ask(name: &str, is_wanted: impl Fn() -> bool) -> Result<Client, i32> {
+    let start = Instant::now();
+    loop {
+        match new_client(name) {
+            Err(_) if start.elapsed() < REFUSED && is_wanted() => std::thread::sleep(AGAIN),
+            result => return result,
+        }
+    }
+}
+
+fn new_client(name: &str) -> Result<Client, i32> {
+    #[cfg(test)]
+    refused::ask(name)?;
+    Client::new(name)
+}
+
 /// Lets this process notice ports that come and go. CoreMIDI only updates its
-/// list while the thread that made the first client runs its run loop.
-fn keep_up_to_date() {
-    static WATCHING: OnceLock<()> = OnceLock::new();
-    WATCHING.get_or_init(|| {
-        let (ready, is_ready) = channel();
-        let thread = std::thread::Builder::new().name("aion-midi-ports".to_owned());
-        // Without it, the list stays as it is now.
-        let _ = thread.spawn(move || {
-            let client = Client::new("aion ports");
-            let _ = ready.send(());
-            while client.is_ok() {
-                // SAFETY: a constant of the system.
-                let mode = unsafe { kCFRunLoopDefaultMode };
-                CFRunLoop::run_in_mode(mode, Duration::from_secs(3600), false);
-                // It returns at once if it has nothing to wait for.
-                std::thread::sleep(Duration::from_millis(10));
+/// list while the thread that made the first client runs its run loop. So one
+/// thread does all of that, and is the first to ask for a client.
+struct Watch {
+    state: Mutex<Watching>,
+    changed: Condvar,
+}
+
+static WATCH: Watch = Watch {
+    state: Mutex::new(Watching::NotStarted),
+    changed: Condvar::new(),
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Watching {
+    /// There is no thread yet.
+    NotStarted,
+    /// The thread asks for a client.
+    Asking,
+    /// The list stays up to date from now on.
+    UpToDate,
+    /// The thread gave up, as CoreMIDI refused with this status.
+    Refused(i32),
+    /// Somebody was told of that. The thread asks again when it is needed.
+    GaveUp,
+}
+
+impl Watch {
+    fn state(&self) -> MutexGuard<'_, Watching> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How it stands, without waiting. Lets the thread ask if it does not. A
+    /// refusal is told only once, and then the next look lets it ask again.
+    fn look(&'static self) -> Watching {
+        let mut state = self.state();
+        match *state {
+            Watching::Refused(_) => std::mem::replace(&mut *state, Watching::GaveUp),
+            _ => self.start(&mut state),
+        }
+    }
+
+    fn get_ready(&'static self) {
+        let mut state = self.state();
+        self.start(&mut state);
+        let is_asking = |state: &mut Watching| *state == Watching::Asking;
+        drop(self.changed.wait_while(state, is_asking));
+    }
+
+    fn start(&'static self, state: &mut Watching) -> Watching {
+        match *state {
+            Watching::Asking | Watching::UpToDate => {}
+            Watching::Refused(_) | Watching::GaveUp => {
+                *state = Watching::Asking;
+                self.changed.notify_all();
             }
-        });
-        let _ = is_ready.recv();
-    });
+            Watching::NotStarted => {
+                let thread = std::thread::Builder::new().name("aion-midi-ports".to_owned());
+                // Without it, the list stays as it is now.
+                if thread.spawn(|| self.run()).is_ok() {
+                    *state = Watching::Asking;
+                }
+            }
+        }
+        *state
+    }
+
+    fn run(&self) {
+        let _client = loop {
+            let result = ask("aion ports", || true);
+            let mut state = self.state();
+            *state = match result {
+                Ok(_) => Watching::UpToDate,
+                Err(status) => Watching::Refused(status),
+            };
+            self.changed.notify_all();
+            if let Ok(client) = result {
+                break client;
+            }
+            let is_idle = |state: &mut Watching| *state != Watching::Asking;
+            drop(self.changed.wait_while(state, is_idle));
+        };
+        loop {
+            // SAFETY: a constant of the system.
+            let mode = unsafe { kCFRunLoopDefaultMode };
+            CFRunLoop::run_in_mode(mode, Duration::from_secs(3600), false);
+            // It returns at once if it has nothing to wait for.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 /// What to do at a time.
@@ -127,6 +252,39 @@ enum Action {
     Stop,
 }
 
+/// An [`Output`] that another thread opens, as CoreMIDI may have to be asked
+/// more than once. Dropping it ends that, without waiting for it.
+pub struct Opening {
+    opened: Receiver<Result<(Client, OutputPort), String>>,
+    port: Port,
+    offset_ms: f64,
+    /// Stays here, as nothing that the caller waits for may depend on that
+    /// thread. `None` once there was a result.
+    on_problem: Option<OnProblem>,
+    _is_wanted: Arc<()>,
+}
+
+type OnProblem = Box<dyn FnOnce(String) + Send>;
+
+impl Opening {
+    /// Waits for the result, but only for so long. It is given only once.
+    pub fn wait(&mut self, patience: Duration) -> Option<Result<Output, Error>> {
+        let opened = match self.opened.recv_timeout(patience) {
+            Ok(opened) => opened,
+            Err(RecvTimeoutError::Timeout) => return None,
+            Err(RecvTimeoutError::Disconnected) => Err("its thread panicked".to_owned()),
+        };
+        let on_problem = self.on_problem.take()?;
+        let output =
+            opened.and_then(|opened| Output::new(opened, &self.port, self.offset_ms, on_problem));
+        Some(output.map_err(|problem| {
+            let name = &self.port.name;
+            let message = format!("could not open the MIDI port {name:?}: {problem}");
+            Error::new("midi_failed", message)
+        }))
+    }
+}
+
 /// An open port. Dropping it stops the device and ends all notes.
 ///
 /// The times are the OSC times of the audio. The offset is added here.
@@ -138,31 +296,59 @@ pub struct Output {
 }
 
 impl Output {
-    /// `on_problem` is told once if sending fails.
+    /// `on_problem` is told once if sending fails. This does not wait. If CoreMIDI
+    /// goes on refusing, the result comes after about 3 seconds.
     pub fn open(
         port: &Port,
         offset_ms: f64,
         on_problem: impl FnOnce(String) + Send + 'static,
-    ) -> Result<Self, Error> {
-        let failed = |problem: String| {
-            let message = format!("could not open the MIDI port {:?}: {problem}", port.name);
-            Error::new("midi_failed", message)
-        };
-        let status = |status| failed(format!("CoreMIDI error {status}"));
-        let client = Client::new("aion").map_err(status)?;
-        let output = client.output_port("aion").map_err(status)?;
+    ) -> Opening {
+        let (sender, opened) = channel();
+        let is_wanted = Arc::new(());
+        let wanted = Arc::downgrade(&is_wanted);
+        let thread = std::thread::Builder::new().name("aion-midi-open".to_owned());
+        let spawned = thread.spawn({
+            let sender = sender.clone();
+            move || {
+                let client = ask("aion", || wanted.strong_count() > 0);
+                let opened = client.and_then(|client| {
+                    let output = client.output_port("aion")?;
+                    Ok((client, output))
+                });
+                // Nobody may want it any more, and then it is closed again.
+                let _ = sender.send(opened.map_err(|status| format!("CoreMIDI error {status}")));
+            }
+        });
+        if let Err(e) = spawned {
+            let _ = sender.send(Err(e.to_string()));
+        }
+        Opening {
+            opened,
+            port: port.clone(),
+            offset_ms,
+            on_problem: Some(Box::new(on_problem)),
+            _is_wanted: is_wanted,
+        }
+    }
+
+    fn new(
+        (client, output): (Client, OutputPort),
+        port: &Port,
+        offset_ms: f64,
+        on_problem: OnProblem,
+    ) -> Result<Self, String> {
         let link = Link {
             _client: client,
             output,
             port: port.clone(),
-            on_problem: Some(Box::new(on_problem)),
+            on_problem: Some(on_problem),
             last: 0,
         };
         let (actions, received) = channel();
         let thread = std::thread::Builder::new()
             .name("aion-midi".to_owned())
             .spawn(move || link.run(&received))
-            .map_err(|e| failed(e.to_string()))?;
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             actions: Some(actions),
             thread: Some(thread),
@@ -183,11 +369,17 @@ impl Output {
     }
 
     pub fn pulse(&self, time: u64) {
-        self.send(time, Action::Pulse);
+        // The port can open in the middle of a bar, before the device starts.
+        if self.running {
+            self.send(time, Action::Pulse);
+        }
     }
 
-    /// Plays a note. `channel` counts from 1.
+    /// Plays a note if the device runs. `channel` counts from 1.
     pub fn note(&self, time: u64, length: Duration, channel: u8, note: u8, velocity: u8) {
+        if !self.running {
+            return;
+        }
         let action = Action::Note {
             channel: channel - 1,
             note,
@@ -237,7 +429,7 @@ struct Link {
     _client: Client,
     output: OutputPort,
     port: Port,
-    on_problem: Option<Box<dyn FnOnce(String) + Send>>,
+    on_problem: Option<OnProblem>,
     /// The host time of the last message.
     last: u64,
 }
@@ -448,6 +640,9 @@ impl Clocks {
         (self.host + ticks(between(self.osc, time))).saturating_sub(ticks(between(time, self.osc)))
     }
 }
+
+#[cfg(test)]
+mod refused;
 
 #[cfg(test)]
 mod tests {

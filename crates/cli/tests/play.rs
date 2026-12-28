@@ -8,10 +8,10 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Lines, Read, Seek, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -89,8 +89,10 @@ fn command(library: &TempDir, args: &[&str]) -> Command {
 struct Playing {
     child: Child,
     /// `None` once it is closed.
-    lines: Option<Lines<BufReader<ChildStdout>>>,
+    lines: Option<Lines>,
 }
+
+type Lines = Box<dyn Iterator<Item = std::io::Result<String>> + Send>;
 
 impl Playing {
     fn start(library: &TempDir, args: &[&str]) -> Self {
@@ -102,8 +104,45 @@ impl Playing {
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         Self {
             child,
-            lines: Some(lines),
+            lines: Some(Box::new(lines)),
         }
+    }
+
+    /// Lets the test fail if it still waits for a line after so long, whether
+    /// others keep coming or not. The lines are then read as they come, so this is
+    /// not for a test that leaves them unread.
+    fn limit(&mut self, limit: Duration) {
+        let lines = self.lines.take().unwrap();
+        let (sender, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in lines {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = Instant::now() + limit;
+        let mut seen = Vec::new();
+        self.lines = Some(Box::new(std::iter::from_fn(move || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match received.recv_timeout(left) {
+                Ok(line) => {
+                    seen.extend(line.as_ref().ok().cloned());
+                    Some(line)
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let is_bar = |line: &String| line.starts_with(r#"{"type":"bar""#);
+                    let bars = seen.iter().filter(|line| is_bar(line)).count();
+                    seen.retain(|line| !is_bar(line));
+                    panic!(
+                        "after {limit:?}, the line that comes next in the test is still missing; \
+                         there were {bars} bars and these lines:\n{}",
+                        seen.join("\n")
+                    )
+                }
+            }
+        })));
     }
 
     fn line(&mut self) -> Option<String> {
@@ -751,6 +790,8 @@ fn a_midi_port_that_appears_while_it_plays_can_be_used() {
     let library = library(PATTERN);
     let args = ["play", "main.js", "--json", "--midi", &name];
     let mut aion = Playing::start(&library, &args);
+    // Without the port, there would be bars and nothing else for ever.
+    aion.limit(Duration::from_secs(60));
     assert_eq!(aion.next()["midi"], Value::Null);
     aion.next_of("bar");
     let with_midi = PATTERN.replace("[low.", "[midi(5).play('x...'), low.");
