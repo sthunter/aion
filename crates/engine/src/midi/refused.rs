@@ -707,3 +707,136 @@ fn stopping_does_not_wait_for_the_port() {
         stop_while_asking(OUTPUT);
     }
 }
+
+/// Whether a port that opens late does so before a pause, during it, or once the
+/// pattern goes on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Opens {
+    Before,
+    During,
+    After,
+}
+
+/// The device never got anything of this pattern when it pauses, so there is
+/// nothing to continue. A pause must not start it either.
+#[test]
+fn a_port_that_opens_around_a_pause_starts_the_device_at_a_bar_line() {
+    if !is_alone("a_port_that_opens_around_a_pause_starts_the_device_at_a_bar_line") {
+        return;
+    }
+    // Bars of a second, with a hit on each line.
+    let text = |id: u32, more: &str| {
+        format!(
+            "export default pattern({{ bpm: 240 }}, [
+                sound('hold', {{ id: {id} }}).play('x... .... .... ....'), {more}
+            ])"
+        )
+    };
+    let pause = |session: &Session| {
+        session.transport().pause();
+        session.wait_for_pause();
+    };
+    let port = Virtual::new();
+    // Whether the first MIDI track is saved during the pause, or before it.
+    for (is_saved_paused, opens) in [
+        (false, Opens::Before),
+        (false, Opens::During),
+        (false, Opens::After),
+        (true, Opens::During),
+        (true, Opens::After),
+    ] {
+        let what = format!("saved while paused: {is_saved_paused}, opens: {opens:?}");
+        port.log.lock().unwrap().clear();
+        *port.started.lock().unwrap() = None;
+        let library = library(&text(1, ""));
+        let request = crate::play::Request {
+            midi: Some(&port.name),
+            once: false,
+            ..request(Preview::Digitakt)
+        };
+        let mut session = Session::start(&library, &request);
+        session.wait_for_bar((2, 1));
+
+        // It is asked again within 100 ms, for up to 3 s.
+        refuse(OUTPUT, ALWAYS, Duration::ZERO);
+        let open = || {
+            refuse(OUTPUT, 0, Duration::ZERO);
+            wait_for("the port", RELOAD, || asked(OUTPUT) > 0);
+            std::thread::sleep(AGAIN / 2);
+        };
+        if is_saved_paused {
+            pause(&session);
+        }
+        save(&library, &text(2, "midi(1).play('x')"));
+        assert_reloads(&session, Change::Structural, RELOAD);
+        if !is_saved_paused {
+            session.wait_for_bar((1, 1));
+            if opens == Opens::Before {
+                open();
+            }
+            // In the middle of the first bar of the new pattern.
+            pause(&session);
+        }
+        if opens == Opens::During {
+            open();
+        }
+        // Longer than anything is sent ahead.
+        std::thread::sleep(3 * AGAIN);
+        assert_eq!(port.log.lock().unwrap().len(), 0, "{what}");
+
+        let resumed = now();
+        session.transport().resume();
+        if opens == Opens::After {
+            wait_for("the resume", RELOAD, || {
+                session.phase() == crate::timeline::Phase::Playing
+            });
+            open();
+        }
+        wait_for("the start", REFUSED, || port.count(NOTE_ON) > 4);
+        let start = port.started.lock().unwrap().unwrap();
+
+        // From now on, a pause is for the device too.
+        pause(&session);
+        std::thread::sleep(2 * AGAIN);
+        let stopped = port.log.lock().unwrap().clone();
+        assert_eq!(stopped.last(), Some(&vec![STOP]), "{what}");
+        std::thread::sleep(2 * AGAIN);
+        assert_eq!(port.log.lock().unwrap().len(), stopped.len(), "{what}");
+        session.transport().resume();
+        let notes = port.count(NOTE_ON);
+        wait_for("more notes", REFUSED, || port.count(NOTE_ON) > notes + 4);
+        let lines = session.finish(Reason::Interrupted);
+        assert_eq!(warnings(&lines), Vec::<String>::new(), "{what}");
+        std::thread::sleep(AGAIN);
+
+        let voices = session.voices();
+        let mut lines = voices.iter().filter(|voice| voice.controls["id"] == 2.0);
+        let first = lines.clone().next().unwrap();
+        let line = lines.find(|voice| apart(voice.due, start).abs() < 0.04);
+        let line = line.unwrap_or_else(|| panic!("{what}: no bar starts at {start}"));
+        assert!(apart(resumed, line.due) > 0.0, "{what}");
+        // With the port open by then, a new pattern brings its start.
+        let is_first = is_saved_paused && opens == Opens::During;
+        assert_eq!(line.id == first.id, is_first, "{what}");
+
+        // Once started, it is always where the pattern is.
+        let log = port.log.lock().unwrap().clone();
+        assert_eq!(log[..2], [vec![START], vec![CLOCK]], "{what}");
+        assert_eq!(log[stopped.len()], [CONTINUE], "{what}");
+        assert_eq!(log.last(), Some(&vec![STOP]), "{what}");
+        let count = |kind: u8| log.iter().filter(|message| message[0] == kind).count();
+        assert_eq!((count(START), count(CONTINUE), count(STOP)), (1, 1, 2));
+        assert_eq!(count(NOTE_ON), count(NOTE_OFF), "{what}");
+        let (mut pulses, mut notes) = (0, 0);
+        for message in &log {
+            match message[0] {
+                CLOCK => pulses += 1,
+                NOTE_ON => {
+                    assert_eq!(pulses, notes * 6 + 1, "{what}: note {notes}");
+                    notes += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+}
