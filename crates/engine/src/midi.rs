@@ -38,6 +38,10 @@ const LINGER: Duration = Duration::from_millis(20);
 const REFUSED: Duration = Duration::from_secs(3);
 const AGAIN: Duration = Duration::from_millis(100);
 
+/// How long after CoreMIDI refused for that long this is still its answer. After
+/// that, it is asked again.
+const FRESH: Duration = Duration::from_secs(1);
+
 /// The code of the error that says to look for a port again later.
 const NOT_READY: &str = "midi_not_ready";
 
@@ -54,45 +58,79 @@ pub struct Port {
     destination: Destination,
 }
 
-fn ports() -> Vec<Port> {
+/// The ports that there are now, or why CoreMIDI cannot be asked for them. Before
+/// this process has a client, even looking at the list would keep it as it is then
+/// for good. A [`Port`] only comes from here, so nothing is sent before then either.
+fn ports() -> Result<Vec<Port>, Unknown> {
+    match WATCH.look() {
+        Watching::UpToDate => {}
+        Watching::Asking => return Err(Unknown::NotReady),
+        Watching::Refused { status, .. } => {
+            let problem = format!("CoreMIDI refused to say which ports there are (error {status})");
+            return Err(Unknown::Failed(problem));
+        }
+        Watching::NotStarted | Watching::GaveUp => {
+            let problem = "could not start a thread to ask CoreMIDI which ports there are";
+            return Err(Unknown::Failed(problem.to_owned()));
+        }
+    }
     let ports = Destinations.into_iter().filter_map(|destination| {
         let name = destination.display_name().or_else(|| destination.name())?;
         Some(Port { name, destination })
     });
-    ports.collect()
+    Ok(ports.collect())
 }
 
-/// The names of the MIDI ports that there are now.
-pub fn port_names() -> Vec<String> {
+/// Why the ports are not known.
+enum Unknown {
+    /// CoreMIDI is still being asked.
+    NotReady,
+    Failed(String),
+}
+
+impl Unknown {
+    /// `wanted` says what the ports were needed for.
+    fn error(self, wanted: &str) -> Error {
+        match self {
+            Self::NotReady => {
+                let message = "CoreMIDI has not said yet which MIDI ports there are; try again";
+                Error::new(NOT_READY, message)
+            }
+            Self::Failed(problem) => {
+                let message = format!(
+                    "{wanted}; {problem}; try again, and restart Aion if that does not help"
+                );
+                Error::new("no_midi_port", message)
+            }
+        }
+    }
+}
+
+/// The names of the MIDI ports that there are now. This can wait for CoreMIDI.
+pub fn port_names() -> Result<Vec<String>, Error> {
     get_ready();
-    ports().into_iter().map(|port| port.name).collect()
+    let ports = ports().map_err(|unknown| unknown.error("could not list the MIDI ports"))?;
+    Ok(ports.into_iter().map(|port| port.name).collect())
 }
 
 /// The port with exactly this name. This does not wait for CoreMIDI: as long as
 /// that has to be asked for the ports, it fails with an error that
 /// [`is_not_ready`] knows.
 pub fn find(name: Option<&str>) -> Result<Port, Error> {
-    let refused = match WATCH.look() {
-        Watching::Asking => {
-            let message = "CoreMIDI has not said yet which MIDI ports there are; try again";
-            return Err(Error::new(NOT_READY, message));
-        }
-        Watching::Refused(status) => format!(
-            "; CoreMIDI refused to keep this list up to date (error {status}), so try again if a \
-             port is missing"
-        ),
-        _ => String::new(),
-    };
-    let mut ports = ports();
+    let not_chosen = format!(
+        "the pattern has MIDI tracks, but no MIDI port is chosen; set midi_device in {FILE_NAME} \
+         or use --midi <name>"
+    );
+    let mut ports = ports().map_err(|unknown| match name {
+        Some(name) => unknown.error(&format!("could not look for the MIDI port {name:?}")),
+        None => unknown.error(&not_chosen),
+    })?;
     let problem = match name {
         Some(name) => match ports.iter().position(|port| port.name == name) {
             Some(at) => return Ok(ports.swap_remove(at)),
             None => format!("there is no MIDI port {name:?}"),
         },
-        None => format!(
-            "the pattern has MIDI tracks, but no MIDI port is chosen; set midi_device in \
-             {FILE_NAME} or use --midi <name>"
-        ),
+        None => not_chosen,
     };
     let names: Vec<_> = ports
         .iter()
@@ -105,7 +143,7 @@ pub fn find(name: Option<&str>) -> Result<Port, Error> {
     };
     Err(Error::new(
         "no_midi_port",
-        format!("{problem}; {available}{refused}"),
+        format!("{problem}; {available}"),
     ))
 }
 
@@ -165,7 +203,7 @@ enum Watching {
     /// The list stays up to date from now on.
     UpToDate,
     /// The thread gave up, as CoreMIDI refused with this status.
-    Refused(i32),
+    Refused { status: i32, at: Instant },
     /// Somebody was told of that. The thread asks again when it is needed.
     GaveUp,
 }
@@ -176,11 +214,14 @@ impl Watch {
     }
 
     /// How it stands, without waiting. Lets the thread ask if it does not. A
-    /// refusal is told only once, and then the next look lets it ask again.
+    /// refusal is told only once and only while it is [`FRESH`], as nobody may have
+    /// looked then. Otherwise, a look lets the thread ask again.
     fn look(&'static self) -> Watching {
         let mut state = self.state();
         match *state {
-            Watching::Refused(_) => std::mem::replace(&mut *state, Watching::GaveUp),
+            Watching::Refused { at, .. } if at.elapsed() < FRESH => {
+                std::mem::replace(&mut *state, Watching::GaveUp)
+            }
             _ => self.start(&mut state),
         }
     }
@@ -195,13 +236,13 @@ impl Watch {
     fn start(&'static self, state: &mut Watching) -> Watching {
         match *state {
             Watching::Asking | Watching::UpToDate => {}
-            Watching::Refused(_) | Watching::GaveUp => {
+            Watching::Refused { .. } | Watching::GaveUp => {
                 *state = Watching::Asking;
                 self.changed.notify_all();
             }
             Watching::NotStarted => {
                 let thread = std::thread::Builder::new().name("aion-midi-ports".to_owned());
-                // Without it, the list stays as it is now.
+                // Without it, the next look tries again.
                 if thread.spawn(|| self.run()).is_ok() {
                     *state = Watching::Asking;
                 }
@@ -216,7 +257,10 @@ impl Watch {
             let mut state = self.state();
             *state = match result {
                 Ok(_) => Watching::UpToDate,
-                Err(status) => Watching::Refused(status),
+                Err(status) => Watching::Refused {
+                    status,
+                    at: Instant::now(),
+                },
             };
             self.changed.notify_all();
             if let Ok(client) = result {

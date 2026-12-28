@@ -203,14 +203,32 @@ impl Virtual {
     }
 }
 
-/// Not a test of its own: it is a port of another process, as a device is, until
-/// that is ended.
+/// A port of another process, as a device is.
+struct OtherPort(String, Running);
+
+impl OtherPort {
+    fn new(name: &str) -> Self {
+        let mut program = program("a_port_for_another_process");
+        let running = Running(program.env(PORT_VAR, name).spawn().unwrap());
+        Self(name.to_owned(), running)
+    }
+
+    /// Starts another process if CoreMIDI really refused that one. It then goes on
+    /// to do so, but not for a new process.
+    fn keep(&mut self) {
+        if self.1.0.try_wait().unwrap().is_some() {
+            *self = Self::new(&self.0);
+        }
+    }
+}
+
+/// Not a test of its own: it is the process of an [`OtherPort`].
 #[test]
 fn a_port_for_another_process() {
     let Ok(name) = std::env::var(PORT_VAR) else {
         return;
     };
-    let client = client(&name);
+    let client = Client::new(&name).expect("OtherPort starts another one");
     let _port = client.virtual_destination(&name, |_| {}).unwrap();
     std::thread::sleep(Duration::from_secs(60));
 }
@@ -235,9 +253,9 @@ fn after_a_brief_refusal_new_ports_are_still_noticed() {
     assert_eq!(error.code, "no_midi_port");
     assert!(!error.message.contains("refused to"), "{error:?}");
 
-    let mut other = program("a_port_for_another_process");
-    let _other = Running(other.env(PORT_VAR, &name).spawn().unwrap());
+    let mut other = OtherPort::new(&name);
     wait_for("the new port", Duration::from_secs(20), || {
+        other.keep();
         find(Some(&name)).is_ok()
     });
     assert_eq!(asked(PORTS), 4);
@@ -256,7 +274,7 @@ fn a_lasting_refusal_of_the_list_is_an_error_and_can_end_later() {
     let error = find(Some("no such port")).unwrap_err();
     assert_eq!(error.code, "no_midi_port");
     let message = &error.message;
-    assert!(message.contains("no MIDI port \"no such port\""));
+    assert!(message.contains("the MIDI port \"no such port\""));
     assert!(message.contains("(error -304)"), "{message}");
 
     // It is not asked in vain for ever, but again when a port is needed.
@@ -266,6 +284,52 @@ fn a_lasting_refusal_of_the_list_is_an_error_and_can_end_later() {
     refuse(PORTS, 2, Duration::ZERO);
     assert!(is_not_ready(&find(None).unwrap_err()));
     get_ready();
+    let error = find(None).unwrap_err();
+    assert_eq!(error.code, "no_midi_port");
+    assert!(!error.message.contains("-304"), "{error:?}");
+}
+
+/// Looking at the list while there is no client would keep it as it is for good.
+#[test]
+fn after_a_lasting_refusal_new_ports_are_still_noticed() {
+    if !is_alone("after_a_lasting_refusal_new_ports_are_still_noticed") {
+        return;
+    }
+    let name = format!("aion-refused-other-{}", std::process::id());
+    refuse(PORTS, ALWAYS, Duration::ZERO);
+    let error = port_names().unwrap_err();
+    assert!(error.message.contains("(error -304)"), "{error:?}");
+    get_ready();
+    let error = find(Some(&name)).unwrap_err();
+    assert!(error.message.contains("(error -304)"), "{error:?}");
+
+    refuse(PORTS, 0, Duration::ZERO);
+    get_ready();
+    let error = find(Some(&name)).unwrap_err();
+    assert!(error.message.contains("there is no MIDI port"), "{error:?}");
+    let mut other = OtherPort::new(&name);
+    wait_for("the new port", Duration::from_secs(20), || {
+        other.keep();
+        find(Some(&name)).is_ok()
+    });
+    assert!(port_names().unwrap().contains(&name));
+}
+
+/// What needed the ports can be gone by the time that CoreMIDI has refused.
+#[test]
+fn a_refusal_that_nobody_was_told_of_does_not_count_later() {
+    if !is_alone("a_refusal_that_nobody_was_told_of_does_not_count_later") {
+        return;
+    }
+    refuse(PORTS, ALWAYS, Duration::ZERO);
+    assert!(is_not_ready(&find(None).unwrap_err()));
+    wait_for("the refusal", REFUSED + 5 * AGAIN, || !is_asking());
+    std::thread::sleep(FRESH + AGAIN);
+    refuse(PORTS, 0, Duration::ZERO);
+    let error = find(None).unwrap_err();
+    assert!(is_not_ready(&error), "{error:?}");
+    get_ready();
+    assert_eq!(asked(PORTS), 1);
     let error = find(None).unwrap_err();
     assert_eq!(error.code, "no_midi_port");
     assert!(!error.message.contains("-304"), "{error:?}");
@@ -562,6 +626,50 @@ fn a_lasting_refusal_while_playing_is_told_and_playing_goes_on() {
     assert_audio_in_time(&session);
     std::thread::sleep(AGAIN);
     port.assert_in_order();
+}
+
+/// As when a device is plugged in after a save that CoreMIDI refused.
+#[test]
+fn a_save_after_a_lasting_refusal_finds_a_port_that_is_new() {
+    if !is_alone("a_save_after_a_lasting_refusal_finds_a_port_that_is_new") {
+        return;
+    }
+    const WITH: &str = "midi(1).play('x')";
+    refuse(PORTS, ALWAYS, Duration::ZERO);
+    let library = library(&text(1, ""));
+    let name = format!("aion-refused-other-{}", std::process::id());
+    let request = crate::play::Request {
+        midi: Some(&name),
+        once: false,
+        ..request(Preview::Digitakt)
+    };
+    let mut session = Session::start(&library, &request);
+    session.wait_for_bar((2, 1));
+    save(&library, &text(1, WITH));
+    let (line, _) = next(&session);
+    assert!(
+        matches!(&line, Line::Error { message, .. } if message.contains("(error -304)")),
+        "{line:?}"
+    );
+
+    refuse(PORTS, 0, Duration::ZERO);
+    let mut other = OtherPort::new(&name);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut text = text(1, WITH);
+    loop {
+        // The other process takes a moment.
+        std::thread::sleep(5 * AGAIN);
+        other.keep();
+        text.push(' ');
+        save(&library, &text);
+        match next(&session).0 {
+            Line::Reload(reload) => break assert_eq!(reload.change, Change::Structural),
+            line => assert!(Instant::now() < deadline, "{line:?}"),
+        }
+    }
+    let lines = session.finish(Reason::Interrupted);
+    assert_eq!(warnings(&lines), Vec::<String>::new());
+    assert_audio_in_time(&session);
 }
 
 /// Stops while CoreMIDI does not even answer the request for this client.
