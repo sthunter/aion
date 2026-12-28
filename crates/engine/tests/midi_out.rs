@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 
 use aion_engine::live::Preview;
 use aion_engine::osc;
+use aion_engine::pattern::{Pattern, step_time};
 use aion_engine::play::{Change, Line, Reason, Request, prepare};
 use aion_engine::report::Error;
 use aion_engine::supercollider::{SearchEnv, resolve};
+use aion_engine::timeline::Phase;
 use common::*;
 use coremidi::{Client, VirtualDestination};
 use tempfile::TempDir;
@@ -32,6 +34,7 @@ const REFUSED: Duration = Duration::from_secs(10);
 
 const CLOCK: &[u8] = &[0xf8];
 const START: &[u8] = &[0xfa];
+const CONTINUE: &[u8] = &[0xfb];
 const STOP: &[u8] = &[0xfc];
 
 /// A message, and the OSC time that CoreMIDI was asked to send it at. When it
@@ -164,12 +167,20 @@ fn note_ons(received: &[Received]) -> Vec<(u64, u8, u8, u8)> {
         .collect()
 }
 
-/// Checks that each note that starts also ends, and that a stop comes last.
+/// Checks that each note that starts also ends, at the latest with a stop, that
+/// nothing comes while the device is stopped, and that a stop comes last.
 #[track_caller]
 fn assert_nothing_hangs(received: &[Received]) {
     assert_eq!(received.last().unwrap().1, STOP);
     let mut sounding = BTreeSet::new();
-    for (_, message) in received {
+    let mut is_running = false;
+    for (index, (_, message)) in received.iter().enumerate() {
+        let is_start = [START, CONTINUE].contains(&&**message);
+        assert_ne!(is_start, is_running, "{index}: {message:x?}");
+        is_running = message != STOP;
+        if !is_running {
+            assert_eq!(sounding, BTreeSet::new(), "{index}");
+        }
         match message[..] {
             [status, note, _] if status & 0xf0 == 0x90 => {
                 assert!(sounding.insert((status & 0x0f, note)), "{message:?}");
@@ -612,4 +623,371 @@ fn midi_settings_apply_after_a_restart_only() {
     session.finish(Reason::Interrupted);
     let start = session.voices()[0].due;
     assert_even(&times(&port.all(), CLOCK), start, 0.0, 0.5 / 24.0);
+}
+
+/// Steps of 125 ms, and each second one is 25 ms late. A note is on every step,
+/// so one that a step with swing starts still sounds when the next step comes.
+const PAUSED: &str = "
+export default pattern({ bpm: 120, bars: 2, swing: 60 }, [
+    sound('hold').play('x...'),
+    midi(1).play('x'),
+    midi(2, { note: 7 }).play('.x.'),
+])";
+
+const OFFSETS: [f64; 3] = [-200.0, 0.0, 200.0];
+
+/// Asks for a pause just in time for this step of [`PAUSED`], counted over all
+/// cycles: about 45 ms before it has to be sent. Returns when it is heard.
+#[track_caller]
+fn pause_before(session: &Session, step: u64, offset_ms: f64) -> u64 {
+    let ahead = 0.1 + (-offset_ms / 1000.0).max(0.0);
+    let time = step_time(120.0, 60.0, step as u32);
+    let steps = (time - ahead - 0.045) / 0.125;
+    session.wait_for_step(steps as u64 / 16, steps % 16.0);
+    session.transport().pause();
+    let (next, bar) = session.wait_for_pause();
+    assert_eq!(next, step);
+    bar.time_of((step % 16) as u32)
+}
+
+/// Lets a paused session go on, and waits until the player knows.
+#[track_caller]
+fn go_on(session: &Session) {
+    session.transport().resume();
+    let asked = Instant::now();
+    while session.phase() != Phase::Playing {
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        sleep(1);
+    }
+}
+
+/// Checks all messages of a pattern that was paused before some steps, and stood
+/// still for so many seconds at each.
+#[track_caller]
+fn assert_paused(
+    received: &[Received],
+    pattern: &Pattern,
+    start: u64,
+    offset: f64,
+    (steps, waits): (&[u64], &[f64]),
+) {
+    let structure = &pattern.structure;
+    let time_of = |step: u64| step_time(structure.bpm, structure.swing, step as u32);
+    // How far from its time something is, if it is this far into the pattern.
+    // What is right at a pause comes after it.
+    let error = |at: u64, time: f64, is_stop: bool| {
+        let pauses = steps.iter().zip(waits);
+        let over = pauses.filter(|(step, _)| {
+            let pause = time_of(**step);
+            pause < time - 1e-6 || (!is_stop && pause < time + 1e-6)
+        });
+        apart(start, at) - offset - time - over.map(|(_, wait)| wait).sum::<f64>()
+    };
+
+    assert_nothing_hangs(received);
+    assert_eq!(times(received, START).len(), 1);
+    assert_eq!(received[0].1, START);
+    for (index, at) in times(received, CLOCK).into_iter().enumerate() {
+        let error = error(at, index as f64 * structure.step_seconds() / 6.0, false);
+        assert!(error.abs() < TOLERANCE, "pulse {index}: {error}");
+    }
+    let notes = note_ons(received);
+    for (index, (at, channel, note, velocity)) in notes.iter().enumerate() {
+        let cycle = index / pattern.notes.len();
+        let expected = &pattern.notes[index % pattern.notes.len()];
+        let found = (*channel, *note, *velocity);
+        assert_eq!(found, (expected.channel, expected.note, expected.velocity));
+        let time = cycle as f64 * structure.cycle_seconds() + expected.time;
+        let error = error(*at, time, false);
+        assert!(error.abs() < TOLERANCE, "note {index}: {error}");
+    }
+
+    let stops = times(received, STOP);
+    let resumed = times(received, CONTINUE);
+    // The last one is the end.
+    assert_eq!((stops.len(), resumed.len()), (steps.len() + 1, steps.len()));
+    for (index, step) in steps.iter().enumerate() {
+        let error = error(stops[index], time_of(*step), true);
+        assert!(error.abs() < TOLERANCE, "stop {index}: {error}");
+        let lead = waits[index] - apart(stops[index], resumed[index]);
+        assert!((-1e-4..TOLERANCE).contains(&lead), "{index}: {lead}");
+    }
+}
+
+#[test]
+fn a_pause_stops_the_device_and_it_continues_with_the_next_pulse() {
+    // Before a step while the note of the last one sounds, before one with swing,
+    // and on the lines of a cycle and of a bar.
+    const STEPS: [u64; 5] = [6, 13, 32, 48, 53];
+    for offset in OFFSETS {
+        let port = Port::new();
+        let library = library(PAUSED);
+        configure(&library, &port, offset);
+        let pattern = evaluated(&library);
+        let mut session = Session::start(&library, &request(Preview::Digitakt));
+        for (index, step) in STEPS.into_iter().enumerate() {
+            let stop = pause_before(&session, step, offset);
+            sleep(300);
+            // Everything is over, and stays so for longer than any offset.
+            let received = port.all();
+            assert_nothing_hangs(&received);
+            let error = apart(stop, received.last().unwrap().0) - offset / 1000.0;
+            assert!(error.abs() < TOLERANCE, "{offset}, step {step}: {error}");
+            // The note of the step before ended early.
+            if step % 2 == 0 {
+                let off = (received.last().unwrap().0, vec![0x80, 60, 0]);
+                assert!(received.contains(&off), "{offset}, step {step}");
+            }
+            sleep(if index == 0 { 1500 } else { 100 });
+            assert_eq!(port.all().len(), received.len(), "{offset}, step {step}");
+            go_on(&session);
+        }
+        session.wait_for_step(3, 13.5);
+        session.finish(Reason::Interrupted);
+        let voices = session.voices();
+        let waits = assert_continues(&voices, &pattern, &STEPS);
+        assert_paused(
+            &port.all(),
+            &pattern,
+            voices[0].due,
+            offset / 1000.0,
+            (&STEPS, &waits),
+        );
+    }
+}
+
+/// However the requests fall, the device gets each pulse and note once and in
+/// order, so it is always where the pattern is.
+#[test]
+fn many_pauses_lose_and_repeat_no_pulse_or_note() {
+    // Steps of 31 ms. The note tells the step.
+    let library = library(
+        "const steps = Array.from({ length: 32 }, (_, note) => note % 5 == 3 ? null : { note })
+        export default pattern({ bpm: 480, bars: 2, swing: 60 }, [
+            midi(1).play(steps), sound('blip', { length: 0.02 }).play('x..'),
+        ])",
+    );
+    let pattern = evaluated(&library);
+    for offset in OFFSETS {
+        let port = Port::new();
+        configure(&library, &port, offset);
+        let mut session = Session::start(&library, &request(Preview::Digitakt));
+        session.wait_for_bar((1, 1));
+        for round in 0..80_u64 {
+            session.transport().toggle();
+            // From much shorter than a look at the requests to longer than it
+            // takes to pause.
+            std::thread::sleep(Duration::from_micros(round * round * 7919 % 400_000));
+        }
+        // Several that go back and forth as soon as each has happened.
+        for _ in 0..10 {
+            session.transport().pause();
+            session.wait_for_pause();
+            go_on(&session);
+        }
+        session.wait_for_bar((1, 2));
+        session.finish(Reason::Interrupted);
+
+        let received = port.all();
+        assert_nothing_hangs(&received);
+        assert_eq!(times(&received, START).len(), 1);
+        let (mut pulses, mut notes) = (0, 0);
+        let mut stops = 0;
+        for (index, (at, message)) in received.iter().enumerate() {
+            match message[..] {
+                [0xf8] => {
+                    pulses += 1;
+                    // The clock is even unless the device is stopped.
+                    let before = received[..index].iter().rev();
+                    let mut before = before.take_while(|(_, m)| m != STOP);
+                    if let Some((last, _)) = before.find(|(_, m)| m == CLOCK) {
+                        let error = apart(*last, *at) - 0.03125 / 6.0;
+                        assert!(error.abs() < TOLERANCE, "pulse {pulses}: {error}");
+                    }
+                }
+                [0x90, note, _] => {
+                    let expected = &pattern.notes[notes % pattern.notes.len()];
+                    assert_eq!(note, expected.note, "{offset}: note {notes}");
+                    let step = notes / pattern.notes.len() * 32 + expected.step as usize;
+                    // Swing is late by 1.2 pulses.
+                    let before = step * 6 + 1 + step % 2;
+                    assert_eq!(pulses, before, "{offset}: note {notes}");
+                    notes += 1;
+                }
+                [0xfc] => stops += 1,
+                _ => {}
+            }
+        }
+        println!("{offset}: {stops} stops, {notes} notes");
+        assert!(stops > 15, "{stops}");
+    }
+}
+
+#[test]
+fn stopping_wins_over_a_pause_and_starts_nothing() {
+    // Steps of half a second. The voice sounds until the pause ends it.
+    let library = library(
+        "export default pattern({ bpm: 30 }, [
+            sound('hold').play('x--- ---- ---- ----'), midi(1).play('x'),
+        ])",
+    );
+    for offset in OFFSETS {
+        for case in 0..5 {
+            let port = Port::new();
+            configure(&library, &port, offset);
+            let mut session = Session::start(&library, &request(Preview::Digitakt));
+            session.wait_for_step(0, 1.1);
+            session.transport().pause();
+            let voice = &session.voices()[0];
+            let released = || session.release_of(voice).first().copied();
+            let mut stop = None;
+            match case {
+                // Nothing was told to end yet.
+                0 => assert_eq!(released(), None),
+                // The stop is still to come.
+                1 => {
+                    while stop.is_none() {
+                        sleep(1);
+                        stop = released();
+                    }
+                    assert_eq!(session.phase(), Phase::Pausing);
+                }
+                // It has just paused. With an offset, the stop is still to come.
+                2 => stop = Some(session.wait_for_pause().1.time_of(2)),
+                // The device was stopped long ago.
+                3 => {
+                    stop = Some(session.wait_for_pause().1.time_of(2));
+                    sleep(400);
+                }
+                // It is just to continue.
+                _ => {
+                    stop = Some(session.wait_for_pause().1.time_of(2));
+                    sleep(400);
+                    go_on(&session);
+                }
+            }
+            let before = port.all().len();
+            let stopped = osc::now();
+            session.finish(Reason::Interrupted);
+            sleep(300);
+            let received = port.all();
+            let what = format!("{offset}, case {case}: {received:x?}");
+            assert_nothing_hangs(&received);
+            let count = |message| times(&received, message).len();
+            assert_eq!(
+                (count(START), count(CONTINUE), count(STOP)),
+                (1, 0, 1),
+                "{what}"
+            );
+            let offset = offset / 1000.0;
+            let at = received.last().unwrap().0;
+            assert!(
+                apart(stopped, at) < offset.max(0.0) + 0.06,
+                "{offset}: {what}"
+            );
+            if let Some(stop) = stop {
+                let error = apart(stop, at) - offset;
+                // Earlier than the pause wanted it, or just then.
+                if case == 1 {
+                    assert!(error < -0.01, "{error}: {what}");
+                } else {
+                    assert!(error.abs() < TOLERANCE, "{error}: {what}");
+                }
+            }
+            if case >= 3 {
+                assert_eq!(received.len(), before, "{what}");
+            }
+        }
+    }
+}
+
+/// Saves while paused. The tempo tells the patterns apart.
+#[test]
+fn a_pattern_that_is_saved_while_paused_brings_its_own_transport() {
+    // Hits and notes twice in a beat.
+    let text = |id: u32, bpm: u32, track: &str| {
+        format!(
+            "export default pattern({{ bpm: {bpm} }}, [
+                sound('hold', {{ id: {id} }}).play('x.'), {track}
+            ])"
+        )
+    };
+    const MIDI: &str = "midi(1).play('x.')";
+    for offset_ms in OFFSETS {
+        let offset = offset_ms / 1000.0;
+        let port = Port::new();
+        let library = library(&text(1, 120, ""));
+        configure(&library, &port, offset_ms);
+        let mut session = Session::start(&library, &request(Preview::Digitakt));
+        // Pauses, and returns all messages once nothing more can come.
+        let pause = |session: &Session| {
+            session.transport().pause();
+            let next = session.wait_for_pause().0;
+            sleep(300);
+            (next, port.all())
+        };
+        let change = |id: u32, bpm: u32, track: &str| {
+            let before = port.all().len();
+            save(&library, &text(id, bpm, track));
+            assert_eq!(next_reload(&session), Change::Structural);
+            // Neither the port nor the pattern starts anything yet.
+            sleep(400);
+            assert_eq!(port.all().len(), before, "{offset}: {id}");
+        };
+        let voice = |id: u32| first_with_id(&session.voices(), f64::from(id)).due;
+        let check_start = |messages: &[Received], id: u32, bpm: f64| {
+            assert_nothing_hangs(messages);
+            assert_eq!(messages[0].1, START);
+            let lead = offset - apart(voice(id), messages[0].0);
+            assert!((0.0..TOLERANCE).contains(&lead), "{offset}: {lead}");
+            let pulses = times(messages, CLOCK);
+            assert_even(&pulses, voice(id), offset, 60.0 / bpm / 24.0);
+            let notes: Vec<_> = note_ons(messages).iter().map(|note| note.0).collect();
+            assert!(notes.len() > 1);
+            assert_even(&notes, voice(id), offset, 30.0 / bpm);
+        };
+
+        // The first MIDI track comes during a pause.
+        session.wait_for_step(0, 5.5);
+        assert_eq!(pause(&session).1, []);
+        change(2, 150, MIDI);
+        go_on(&session);
+        session.wait_for_step(0, 9.5);
+        let (_, first) = pause(&session);
+        check_start(&first, 2, 150.0);
+        assert_eq!(times(&first, START).len(), 1);
+
+        // Another pattern starts afresh, and does not continue.
+        change(3, 180, MIDI);
+        go_on(&session);
+        session.wait_for_step(0, 9.5);
+        let (_, all) = pause(&session);
+        let second = &all[first.len()..];
+        check_start(second, 3, 180.0);
+        assert_eq!(times(second, CONTINUE).len(), 0);
+
+        // One that is undone leaves the device where it is.
+        change(4, 200, "");
+        save(&library, &text(3, 180, MIDI));
+        assert_eq!(next_reload(&session), Change::None);
+        let count = all.len();
+        go_on(&session);
+        sleep(800);
+        let (_, all) = pause(&session);
+        assert_nothing_hangs(&all);
+        assert_eq!(all[count].1, CONTINUE);
+        assert_eq!(times(&all, START).len(), 2);
+
+        // Without MIDI tracks, the device stays stopped, also after more pauses.
+        change(5, 210, "");
+        go_on(&session);
+        for bar in 0..2 {
+            session.wait_for_step(bar, 9.5);
+            let (_, now) = pause(&session);
+            assert_eq!(now, all, "{offset}");
+            go_on(&session);
+        }
+        session.finish(Reason::Interrupted);
+        assert_eq!(port.all(), all, "{offset}");
+    }
 }

@@ -15,7 +15,8 @@
 //!
 //! A pattern can be paused, see [`Transport`]. What was sent cannot be taken
 //! back, so it stops before the first step that nothing was sent for. All later
-//! times move once it goes on.
+//! times move once it goes on. A MIDI device is stopped at that step, and told to
+//! continue if the same pattern goes on. Another pattern starts it afresh.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -488,6 +489,9 @@ struct Course {
     free: u64,
     /// Each track's last voice.
     last: Vec<Option<i32>>,
+    /// A pause stopped the MIDI device within this pattern, and nothing was sent
+    /// since. The next pulse is the one after the last that the device got.
+    is_midi_held: bool,
 }
 
 impl Course {
@@ -500,6 +504,7 @@ impl Course {
             position: Position::default(),
             free: 0,
             last: vec![None; pattern.structure.tracks.len()],
+            is_midi_held: false,
             pattern,
         }
     }
@@ -542,8 +547,8 @@ enum Pause {
     /// yet either: which one it can be depends on what is sent until then, on
     /// when the pattern started, which a stall moves, and on which one plays.
     Planned,
-    /// All voices were told to end at this step. From here on, nothing is sent,
-    /// and the times of the pattern stay as they are.
+    /// All voices and MIDI notes were told to end at this step. From here on,
+    /// nothing is sent, and the times of the pattern stay as they are.
     Released(u64),
     /// The time of the step has come.
     Held(u64),
@@ -720,6 +725,11 @@ impl Player<'_> {
                     let wait = between(after(looked, self.lookahead), time);
                     if wait.is_zero() {
                         self.release_all(time);
+                        if let Some(midi) = &mut self.midi {
+                            // It does not run if it was only just to continue.
+                            course.is_midi_held |= midi.is_running();
+                            midi.stop(time);
+                        }
                         course.last.fill(None);
                         pause = Some(Pause::Released(step));
                     } else {
@@ -740,6 +750,15 @@ impl Player<'_> {
 
             let free = course.pattern.structure.step_after(next_seconds);
             course.free = course.free.max(free);
+            // Only now, with the first message, as another pause or pattern could
+            // come before it. Another pattern starts the device below.
+            let is_replaced = matches!(item, Item::Line) && course.next.is_some();
+            if course.is_midi_held && !is_replaced {
+                course.is_midi_held = false;
+                if let Some(midi) = &mut self.midi {
+                    midi.go_on(time);
+                }
+            }
             let event = match item {
                 Item::Hit(event) => event,
                 Item::Pulse => {
@@ -820,6 +839,7 @@ impl Player<'_> {
         course.start = time;
         course.position = Position::default();
         course.free = 0;
+        course.is_midi_held = false;
     }
 
     /// Tells all voices to end at `time`.
@@ -1317,8 +1337,9 @@ impl Player<'_> {
     /// Stops the sound, `scsynth` and the MIDI device, and reports if that went
     /// wrong.
     fn finish(mut self) {
-        // First, as `scsynth` can take a while. The sound ends now too.
-        if let Some(midi) = self.midi.as_mut().filter(|midi| midi.is_running()) {
+        // First, as `scsynth` can take a while. The sound ends now too. This also
+        // replaces a stop or start that is still to come.
+        if let Some(midi) = &mut self.midi {
             midi.stop(now());
         }
         drop(self.live);
