@@ -5,16 +5,17 @@
 //! `aion`, and it sets `AION_SILENT=1`. Only a pattern of nothing but MIDI
 //! tracks, which has no voices to hear, is also played with `AION_SILENT=0`.
 
+mod common;
+
 use std::fs;
-use std::io::{BufRead, BufReader, Lines, Read, Seek, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use aion_engine::supercollider::{SearchEnv, resolve};
-use coremidi::Client;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -88,8 +89,10 @@ fn command(library: &TempDir, args: &[&str]) -> Command {
 struct Playing {
     child: Child,
     /// `None` once it is closed.
-    lines: Option<Lines<BufReader<ChildStdout>>>,
+    lines: Option<Lines>,
 }
+
+type Lines = Box<dyn Iterator<Item = std::io::Result<String>> + Send>;
 
 impl Playing {
     fn start(library: &TempDir, args: &[&str]) -> Self {
@@ -101,8 +104,45 @@ impl Playing {
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         Self {
             child,
-            lines: Some(lines),
+            lines: Some(Box::new(lines)),
         }
+    }
+
+    /// Lets the test fail if it still waits for a line after so long, whether
+    /// others keep coming or not. The lines are then read as they come, so this is
+    /// not for a test that leaves them unread.
+    fn limit(&mut self, limit: Duration) {
+        let lines = self.lines.take().unwrap();
+        let (sender, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in lines {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = Instant::now() + limit;
+        let mut seen = Vec::new();
+        self.lines = Some(Box::new(std::iter::from_fn(move || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match received.recv_timeout(left) {
+                Ok(line) => {
+                    seen.extend(line.as_ref().ok().cloned());
+                    Some(line)
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let is_bar = |line: &String| line.starts_with(r#"{"type":"bar""#);
+                    let bars = seen.iter().filter(|line| is_bar(line)).count();
+                    seen.retain(|line| !is_bar(line));
+                    panic!(
+                        "after {limit:?}, the line that comes next in the test is still missing; \
+                         there were {bars} bars and these lines:\n{}",
+                        seen.join("\n")
+                    )
+                }
+            }
+        })));
     }
 
     fn line(&mut self) -> Option<String> {
@@ -575,7 +615,7 @@ fn a_terminal_shows_one_grid_that_follows_saves_and_goes_away() {
 fn a_terminal_that_takes_nothing_does_not_hold_up_a_dense_pattern() {
     let name = format!("aion-cli-stalled-{}", std::process::id());
     let (sender, received) = mpsc::channel();
-    let client = Client::new(&name).unwrap();
+    let client = common::client(&name);
     let _port = client
         .virtual_destination(&name, move |packets| {
             let now = Instant::now();
@@ -750,6 +790,8 @@ fn a_midi_port_that_appears_while_it_plays_can_be_used() {
     let library = library(PATTERN);
     let args = ["play", "main.js", "--json", "--midi", &name];
     let mut aion = Playing::start(&library, &args);
+    // Without the port, there would be bars and nothing else for ever.
+    aion.limit(Duration::from_secs(60));
     assert_eq!(aion.next()["midi"], Value::Null);
     aion.next_of("bar");
     let with_midi = PATTERN.replace("[low.", "[midi(5).play('x...'), low.");
@@ -760,7 +802,7 @@ fn a_midi_port_that_appears_while_it_plays_can_be_used() {
     assert!(error["message"].as_str().unwrap().contains(&name));
 
     let (sender, received) = mpsc::channel();
-    let client = Client::new(&name).unwrap();
+    let client = common::client(&name);
     let port = client.virtual_destination(&name, move |packets| {
         for packet in packets.iter() {
             let _ = sender.send(packet.data().to_vec());
@@ -794,7 +836,7 @@ fn a_midi_port_that_appears_while_it_plays_can_be_used() {
 #[test]
 fn midi_shows_in_text_and_needs_a_port() {
     let name = format!("aion-cli-text-{}", std::process::id());
-    let client = Client::new(&name).unwrap();
+    let client = common::client(&name);
     let _port = client.virtual_destination(&name, |_| {}).unwrap();
     let library = library("export default pattern({ bpm: 480 }, [midi(5).play('x...')])");
     let output = command(&library, &["play", "main.js"]).output().unwrap();
@@ -829,7 +871,7 @@ fn midi_shows_in_text_and_needs_a_port() {
 fn a_second_signal_soon_after_the_first_still_ends_the_note() {
     let name = format!("aion-cli-twice-{}", std::process::id());
     let (sender, received) = mpsc::channel();
-    let client = Client::new(&name).unwrap();
+    let client = common::client(&name);
     let _port = client
         .virtual_destination(&name, move |packets| {
             for packet in packets.iter() {
@@ -909,7 +951,7 @@ fn a_signal_a_second_after_the_first_ends_a_stop_that_hangs() {
 fn muting_changes_neither_the_midi_nor_the_output_format() {
     let name = format!("aion-cli-muted-{}", std::process::id());
     let (sender, received) = mpsc::channel();
-    let client = Client::new(&name).unwrap();
+    let client = common::client(&name);
     let _port = client
         .virtual_destination(&name, move |packets| {
             for packet in packets.iter() {

@@ -365,6 +365,7 @@ impl Reloader {
             script: Ok(good.clone()),
             is_new: false,
             is_unread: false,
+            awaits_ports: false,
             told: None,
             good,
             build,
@@ -471,6 +472,9 @@ struct Watcher {
     /// Whether the scripts were read too early, and have to be read again even
     /// if they do not change any more.
     is_unread: bool,
+    /// Whether `script` cannot be judged before CoreMIDI has said which ports
+    /// there are.
+    awaits_ports: bool,
     /// The error in `script` that was reported.
     told: Option<Error>,
     /// The last script that was fine, which is what plays.
@@ -524,6 +528,9 @@ impl Watcher {
                 }
             }
             last = now;
+            if self.awaits_ports && !midi::is_asking() {
+                self.tell(News::default(), player);
+            }
 
             if self.compiling.is_none()
                 && let Some(file) = self.waiting.pop_front()
@@ -712,6 +719,7 @@ impl Watcher {
             let version = self.check(&script)?;
             Ok((script, version))
         });
+        self.awaits_ports = checked.as_ref().is_err_and(midi::is_not_ready);
         let mut version = None;
         match checked {
             Ok((script, checked)) => match self.load(&checked, player) {
@@ -731,7 +739,7 @@ impl Watcher {
                 }
             },
             Err(mut error) => {
-                let is_early = self.is_early(judged.as_deref());
+                let is_early = self.is_early(judged.as_deref()) || self.awaits_ports;
                 let uses = |script: &Script| {
                     let mut files = script.1.engines().into_iter().map(|e| engine_file(&e));
                     judged.is_some() && files.any(|file| Some(file) == judged)
