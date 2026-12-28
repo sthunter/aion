@@ -3,23 +3,24 @@
 //! It stays in the ordinary screen, below whatever the shell printed. Between
 //! two frames the cursor rests on the first row of the block. So a terminal that
 //! wraps lines anew after a resize takes the cursor along with the block, and
-//! nothing above the cursor ever has to be touched. No terminal mode is changed,
-//! so there is none to restore.
+//! nothing above the cursor ever has to be touched. Typed keys do not move it, see
+//! [`crate::keyboard`].
 //!
 //! [`Monitor`] has no clock and no terminal: it is told what happened, and gives
 //! the text to print for a time and a size. It only knows the present. Frames
 //! that a slow terminal had no time for are never made.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use aion_engine::osc::between;
 use aion_engine::play::{Change, Line, Start};
-use aion_engine::timeline::{Moment, Phase, Timeline};
+use aion_engine::timeline::{Moment, Phase, Timeline, Transport};
 
-use super::{At, Size, Style, Text, View, frame, startup};
+use super::{At, Size, State, Style, Text, View, frame, startup};
 
 /// The shortest time between two frames: at most 30 in a second.
 const FRAME: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(30));
@@ -29,6 +30,10 @@ const POLL: Duration = Duration::from_millis(100);
 
 /// How long it says that a save was loaded.
 const NOTICE: Duration = Duration::from_secs(2);
+
+/// How long the block has to go away before another program gets the terminal,
+/// which can be stuck.
+const GIVE_WAY: Duration = Duration::from_millis(200);
 
 /// How many errors and warnings wait for a terminal that is slow to print.
 const MAX_MESSAGES: usize = 100;
@@ -58,6 +63,10 @@ pub struct Monitor {
     /// Whether something happened since the last frame.
     is_fresh: bool,
     is_over: bool,
+    /// What Space goes to. `None` if no keys are read.
+    keys: Option<Transport>,
+    /// Whether another program has the terminal.
+    is_hidden: bool,
     drawn: Option<Drawn>,
 }
 
@@ -95,6 +104,8 @@ impl Monitor {
             heard: None,
             is_fresh: false,
             is_over: false,
+            keys: None,
+            is_hidden: false,
             drawn: None,
         }
     }
@@ -139,6 +150,37 @@ impl Monitor {
         }
     }
 
+    /// Pauses or resumes. Before the block is there, it does not say that Space
+    /// does this, so then it does nothing.
+    fn press_space(&mut self) {
+        let is_shown = self.start.is_some() && !self.is_over && !self.is_hidden;
+        if let Some(keys) = self.keys.as_ref().filter(|_| is_shown) {
+            keys.toggle();
+            self.is_fresh = true;
+        }
+    }
+
+    /// Lets the next frame draw all of the block at the cursor, wherever that is
+    /// by now. `keys` is what Space goes to, if keys are read.
+    fn show(&mut self, keys: Option<Transport>) {
+        self.keys = keys;
+        self.is_hidden = false;
+        self.is_fresh = true;
+        if let Some(drawn) = &mut self.drawn {
+            drawn.lines.fill(String::new());
+        }
+    }
+
+    /// Lets the next frame take the block away, and draws nothing after that.
+    /// Errors and warnings wait. If something else was printed since the last
+    /// frame, the block `is_lost`, and stays where it is.
+    fn hide(&mut self, is_lost: bool) {
+        self.is_hidden = true;
+        if is_lost {
+            self.drawn = None;
+        }
+    }
+
     /// Prints `text` above the block with the next frame.
     fn say(&mut self, text: &str) {
         if self.messages.len() < MAX_MESSAGES {
@@ -151,6 +193,10 @@ impl Monitor {
     /// The text that brings the terminal up to date, if it is not. Once playing
     /// is over, it takes the block away and says so.
     pub fn draw(&mut self, now: u64, size: Size) -> Option<String> {
+        if self.is_hidden && !self.is_over {
+            let old = self.drawn.take()?;
+            return Some(format!("\r{}", erased(&old, size)));
+        }
         if !self.is_over && !self.time_to_frame(now).is_zero() {
             return None;
         }
@@ -190,15 +236,13 @@ impl Monitor {
             return None;
         }
         let mut text = "\r".to_owned();
-        let mut rows = old.as_ref().map_or(0, |old| old.lines.len());
-        if rows > 0 && old.is_some_and(|old| old.size != size) {
-            // The rows may have been wrapped or cut, so nobody knows how many
-            // there are. But they start here, and they are the last ones.
-            text += "\x1b[J";
-            rows = 0;
-        } else if !above.is_empty() {
-            text += &block(&[], rows);
-            rows = 0;
+        let mut rows = 0;
+        if let Some(old) = old {
+            if old.size != size || !above.is_empty() {
+                text += &erased(&old, size);
+            } else {
+                rows = old.lines.len();
+            }
         }
         text += &above;
         text += &block(&lines, rows);
@@ -239,10 +283,14 @@ impl Monitor {
             file: &start.file,
             pattern,
             at: self.at,
-            paused: moment.phase == Phase::Paused,
+            state: match (moment.phase, moment.pause_wanted) {
+                (Phase::Playing, _) => State::Playing,
+                (Phase::Pausing, _) => State::Pausing,
+                (Phase::Paused, true) => State::Paused,
+                (Phase::Paused, false) => State::Resuming,
+            },
             muted: start.silent,
-            // T-56 reads them.
-            keys: false,
+            keys: self.keys.is_some(),
             pending: moment.pending,
             reloaded: !self.notice_left(now).is_zero(),
             clipping: self.clipping.over_db,
@@ -269,6 +317,10 @@ impl Monitor {
 
     /// How long until the next look at the clock can change anything.
     pub fn wait(&self, now: u64) -> Duration {
+        if self.is_hidden {
+            let is_gone = self.drawn.is_none();
+            return if is_gone { POLL } else { Duration::ZERO };
+        }
         let mut wait = POLL;
         let moment = self.timeline.look(now);
         // Printing can take so long that the last frame is old by now.
@@ -278,6 +330,10 @@ impl Monitor {
         }
         if let Some(next) = moment.next {
             wait = wait.min(between(now, next));
+        }
+        // Nothing tells when the player follows a request.
+        if (moment.phase == Phase::Paused) != moment.pause_wanted {
+            wait = wait.min(FRAME);
         }
         let notice = self.notice_left(now);
         if !notice.is_zero() {
@@ -331,6 +387,19 @@ fn printable(message: &str, style: Style) -> String {
         .collect()
 }
 
+/// Clears the block from its first row on, and goes back there.
+fn erased(old: &Drawn, size: Size) -> String {
+    if old.lines.is_empty() {
+        String::new()
+    } else if old.size == size {
+        block(&[], old.lines.len())
+    } else {
+        // The rows may have been wrapped or cut, so nobody knows how many there
+        // are. But they start here, and they are the last ones.
+        "\x1b[J".to_owned()
+    }
+}
+
 /// Writes `lines` from the row of the cursor on, clears what is left of the
 /// `rows` that were there, and goes back to the first row.
 fn block(lines: &[String], rows: usize) -> String {
@@ -357,6 +426,9 @@ fn block(lines: &[String], rows: usize) -> String {
 pub struct Desk {
     monitor: Mutex<Monitor>,
     news: Condvar,
+    /// Whether something is being printed. Only changes while `monitor` is held.
+    is_printing: AtomicBool,
+    printed: Condvar,
     now: fn() -> u64,
 }
 
@@ -366,6 +438,8 @@ impl Desk {
         Self {
             monitor: Mutex::new(monitor),
             news: Condvar::new(),
+            is_printing: AtomicBool::new(false),
+            printed: Condvar::new(),
             now,
         }
     }
@@ -386,6 +460,32 @@ impl Desk {
         self.news.notify_one();
     }
 
+    pub fn press_space(&self) {
+        self.monitor().press_space();
+        self.news.notify_one();
+    }
+
+    /// Shows the block again from where the cursor is now. `keys` is what Space
+    /// goes to, if keys are read.
+    pub fn show(&self, keys: Option<Transport>) {
+        self.monitor().show(keys);
+        self.news.notify_one();
+    }
+
+    /// Prints nothing from now on, until [`Desk::show`] or the end. If this
+    /// process still has the terminal, `is_ours`, it takes the block away first.
+    /// Returns once that is done, unless the terminal is stuck.
+    pub fn hide(&self, is_ours: bool) {
+        let mut monitor = self.monitor();
+        monitor.hide(!is_ours);
+        self.news.notify_one();
+        let is_busy = |monitor: &mut Monitor| {
+            let is_shown = monitor.drawn.is_some() && !monitor.is_over;
+            is_shown || self.is_printing.load(Ordering::Relaxed)
+        };
+        let _ = self.printed.wait_timeout_while(monitor, GIVE_WAY, is_busy);
+    }
+
     /// Draws until playing is over. Returns whether everything was printed, and
     /// stops at once if something was not.
     pub fn draw(&self, output: &mut impl Write, size: impl Fn() -> Size) -> bool {
@@ -394,12 +494,16 @@ impl Desk {
             let text = monitor.draw((self.now)(), size());
             let is_over = monitor.is_over;
             if let Some(text) = text {
+                self.is_printing.store(true, Ordering::Relaxed);
                 drop(monitor);
                 let printed = output.write_all(text.as_bytes());
-                if printed.and_then(|()| output.flush()).is_err() {
+                let printed = printed.and_then(|()| output.flush());
+                monitor = self.monitor();
+                self.is_printing.store(false, Ordering::Relaxed);
+                self.printed.notify_all();
+                if printed.is_err() {
                     return false;
                 }
-                monitor = self.monitor();
             }
             if is_over {
                 return true;

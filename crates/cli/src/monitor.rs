@@ -75,6 +75,33 @@ pub struct At {
     pub step: u32,
 }
 
+/// Whether the pattern goes on, and what was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Playing,
+    /// Still playing, but a pause was asked for.
+    Pausing,
+    /// The player has stopped.
+    Paused,
+    /// Still stopped, but asked to go on.
+    Resuming,
+}
+
+impl State {
+    fn is_paused(self) -> bool {
+        matches!(self, Self::Paused | Self::Resuming)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Playing => "Playing",
+            Self::Pausing => "Pausing",
+            Self::Paused => "Paused",
+            Self::Resuming => "Resuming",
+        }
+    }
+}
+
 /// What one frame shows.
 #[derive(Debug, Clone)]
 pub struct View<'a> {
@@ -83,7 +110,7 @@ pub struct View<'a> {
     pub pattern: &'a InspectedPattern,
     /// `None` before the first bar starts.
     pub at: Option<At>,
-    pub paused: bool,
+    pub state: State,
     pub muted: bool,
     /// Whether Space pauses and resumes.
     pub keys: bool,
@@ -251,10 +278,11 @@ fn header(view: &View, text: &Text) -> String {
 }
 
 fn footer(view: &View, text: &Text) -> String {
-    let (state, key) = if view.paused {
-        ("Paused", "Space resume")
-    } else {
-        ("Playing", "Space pause")
+    let state = view.state.name();
+    // What pressing it does now, which changes as soon as it was pressed.
+    let key = match view.state {
+        State::Playing | State::Resuming => "Space pause",
+        State::Pausing | State::Paused => "Space resume",
     };
     let muted = view.muted.then_some("Muted");
     let key = view.keys.then_some(key);
@@ -281,7 +309,7 @@ fn messages(view: &View, text: &Text) -> Vec<String> {
         messages.push(text.mark(Role::Error, "Clipping", &line));
     }
     if view.pending {
-        let when = if view.paused {
+        let when = if view.state.is_paused() {
             "starts at bar 1 on resume"
         } else {
             "starts at the next bar"
@@ -314,7 +342,11 @@ fn failure_line(view: &View, failure: &Diagnostic, text: &Text) -> String {
     } else {
         place.trim_end().to_owned()
     };
-    let state = if view.paused { "Keeping" } else { "Playing" };
+    let state = if view.state.is_paused() {
+        "Keeping"
+    } else {
+        "Playing"
+    };
     let dot = if text.style.unicode { "·" } else { "-" };
     let whole = format!("{line}  {dot}  {state} last valid pattern");
     if width(&whole) <= text.width {
@@ -350,7 +382,7 @@ fn compact(view: &View, text: &Text) -> String {
         step: 0,
     });
     let (bar, step, bars) = (at.bar, at.step + 1, view.pattern.bars);
-    let state = if view.paused { "Paused" } else { "Playing" };
+    let state = view.state.name();
     let muted = if view.muted { "muted" } else { "" };
     let failed = view.failure.is_some();
     // From the fullest to the shortest. `aion check` prints all of a failure.
