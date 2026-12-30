@@ -1,0 +1,147 @@
+name: Prepare macOS Release Artifacts
+
+# Builds and verifies native Apple Silicon and Intel archives as review-only CI artifacts.
+# Read-only permissions ensure this workflow cannot publish a release or modify any tap.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Expected version matching Cargo.toml (optional, e.g. 0.1.0 or v0.1.0)"
+        required: false
+        type: string
+      require_gatekeeper:
+        description: "Fail unless spctl --assess accepts the binary (enable for signed/notarized releases)"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Record runner environment
+        run: |
+          sw_vers
+          uname -m
+          rustc --version
+          cargo --version
+
+      - name: Build, package, and verify archive
+        env:
+          TARGET: ${{ matrix.target }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REQUIRE_GATEKEEPER: ${{ inputs.require_gatekeeper }}
+        run: |
+          set -eu
+          set -- --target "$TARGET" --out dist
+          if [ -n "$INPUT_VERSION" ]; then
+            set -- "$@" --version "$INPUT_VERSION"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            set -- "$@" --version "$REF_NAME"
+          fi
+          if [ "$REQUIRE_GATEKEEPER" = "true" ]; then
+            set -- "$@" --require-gatekeeper
+          fi
+          sh scripts/package.sh "$@"
+
+      - name: Run packaging checks on native runner
+        run: sh scripts/test-package.sh
+
+      - name: Upload per-architecture review artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aion-release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  assemble:
+    name: Assemble SHA256SUMS and review bundle
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-staging
+          pattern: aion-release-*
+          merge-multiple: true
+
+      - name: Merge and verify SHA256SUMS and metadata agreement
+        run: |
+          set -eu
+          cd release-staging
+
+          # Confirm exactly one metadata file per target exists and both agree on version.
+          arm_meta=$(find . -maxdepth 1 -name 'aion-*-aarch64-apple-darwin.metadata.txt' | sort)
+          x86_meta=$(find . -maxdepth 1 -name 'aion-*-x86_64-apple-darwin.metadata.txt' | sort)
+          test -n "$arm_meta"
+          test -n "$x86_meta"
+          test "$(printf '%s\n' "$arm_meta" | wc -l | tr -d '[:space:]')" -eq 1
+          test "$(printf '%s\n' "$x86_meta" | wc -l | tr -d '[:space:]')" -eq 1
+          arm_ver=$(awk -F= '/^version=/{print $2; exit}' "$arm_meta")
+          x86_ver=$(awk -F= '/^version=/{print $2; exit}' "$x86_meta")
+          test "$arm_ver" = "$x86_ver"
+
+          arm_archive="aion-${arm_ver}-aarch64-apple-darwin.tar.gz"
+          x86_archive="aion-${x86_ver}-x86_64-apple-darwin.tar.gz"
+          test -f "$arm_archive"
+          test -f "$x86_archive"
+
+          cat "${arm_archive}.sha256" "${x86_archive}.sha256" | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+          {
+            echo "## Prepared macOS Release Artifacts (v${arm_ver})"
+            echo ""
+            echo "Review-only CI artifacts. No release was published and no Homebrew tap was modified."
+            echo ""
+            echo "### SHA256SUMS"
+            echo '```text'
+            cat SHA256SUMS
+            echo '```'
+            for meta in "$arm_meta" "$x86_meta"; do
+              echo ""
+              echo "### $(basename "$meta")"
+              echo '```text'
+              cat "$meta"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload combined review bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: aion-release-bundle
+          path: release-staging/*
+          if-no-files-found: error
+          retention-days: 30
