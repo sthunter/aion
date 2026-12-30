@@ -89,6 +89,11 @@ jobs:
     timeout-minutes: 5
 
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
       - name: Download native artifacts
         uses: actions/download-artifact@v4
         with:
@@ -96,7 +101,7 @@ jobs:
           pattern: aion-release-*
           merge-multiple: true
 
-      - name: Merge and verify SHA256SUMS and metadata agreement
+      - name: Merge SHA256SUMS, generate installers, and verify agreement
         run: |
           set -eu
           cd release-staging
@@ -120,10 +125,27 @@ jobs:
           cat "${arm_archive}.sha256" "${x86_archive}.sha256" | sort -k2 > SHA256SUMS
           sha256sum -c SHA256SUMS
 
+          sh ../repo/scripts/generate-installers.sh \
+            --version "$arm_ver" \
+            --checksums SHA256SUMS \
+            --out .
+
+          test -x install.sh
+          test -f Formula/aion.rb
+          arm_sha=$(awk -v n="$arm_archive" '$2 == n { print $1 }' SHA256SUMS)
+          x86_sha=$(awk -v n="$x86_archive" '$2 == n { print $1 }' SHA256SUMS)
+          grep -Fq "$arm_sha" install.sh
+          grep -Fq "$x86_sha" install.sh
+          grep -Fq "$arm_sha" Formula/aion.rb
+          grep -Fq "$x86_sha" Formula/aion.rb
+
           {
             echo "## Prepared macOS Release Artifacts (v${arm_ver})"
             echo ""
             echo "Review-only CI artifacts. No release was published and no Homebrew tap was modified."
+            echo ""
+            echo "- Release assets: both \`.tar.gz\` archives, matching \`.sha256\` files, \`SHA256SUMS\`, and \`install.sh\`."
+            echo "- Staged for operator review (separate tap repository): \`Formula/aion.rb\`."
             echo ""
             echo "### SHA256SUMS"
             echo '```text'
@@ -142,6 +164,50 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: aion-release-bundle
-          path: release-staging/*
+          path: release-staging/
           if-no-files-found: error
           retention-days: 30
+
+  verify-brew:
+    name: Verify installers and local Homebrew tap (${{ matrix.target }})
+    needs: assemble
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Download combined review bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: aion-release-bundle
+          path: release-staging
+
+      - name: Run offline installer fixture checks
+        run: sh repo/scripts/test-installers.sh
+
+      - name: Exercise local Homebrew tap install and brew test
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          meta=$(find release-staging -maxdepth 1 -name "aion-*-${TARGET}.metadata.txt" | sort)
+          test -n "$meta"
+          test "$(printf '%s\n' "$meta" | wc -l | tr -d '[:space:]')" -eq 1
+          ver=$(awk -F= '/^version=/{print $2; exit}' "$meta")
+          sh repo/scripts/test-brew-tap.sh \
+            --formula release-staging/Formula/aion.rb \
+            --archive-dir release-staging \
+            --checksums release-staging/SHA256SUMS \
+            --version "$ver"
