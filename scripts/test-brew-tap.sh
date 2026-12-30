@@ -16,7 +16,7 @@ INSTALLED=0
 
 cleanup() {
     if [ "$INSTALLED" -eq 1 ] && [ -n "$TAP_NAME" ]; then
-        brew uninstall --formula "$TAP_NAME/aion" >/dev/null 2>&1 || true
+        brew uninstall --formula --ignore-dependencies "$TAP_NAME/aion" >/dev/null 2>&1 || true
     fi
     if [ "$TAPPED" -eq 1 ] && [ -n "$TAP_NAME" ]; then
         brew untap "$TAP_NAME" >/dev/null 2>&1 || true
@@ -208,11 +208,11 @@ export HOMEBREW_NO_ENV_HINTS=1
 export HOMEBREW_NO_ANALYTICS=1
 export HOMEBREW_CACHE="$BREW_CACHE"
 
-brew tap "$TAP_NAME" "$TAP_DIR"
 TAPPED=1
+brew tap "$TAP_NAME" "$TAP_DIR"
 
-brew install --formula "$TAP_NAME/aion"
 INSTALLED=1
+brew install --formula "$TAP_NAME/aion"
 
 brew test "$TAP_NAME/aion"
 

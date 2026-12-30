@@ -666,10 +666,11 @@ make_bad_release() {
     cat "$fx_dir/aion-0.3.0-aarch64-apple-darwin.tar.gz.sha256" \
         "$fx_dir/aion-0.3.0-x86_64-apple-darwin.tar.gz.sha256" | sort -k2 > "$fx_dir/SHA256SUMS"
     sh "$GEN_SH" --version "0.3.0" --checksums "$fx_dir/SHA256SUMS" --out "$dist_dir" >/dev/null
+    err_log="$TMP_ROOT/bad-${label}.stderr"
     if env -i HOME="$HOME_ARM" TMPDIR="$TMP_ARM" PATH="$SHIMS:/usr/bin:/bin" \
         MOCK_OS="Darwin" MOCK_ARCH="arm64" MOCK_CURL_MODE="serve" \
         MOCK_CURL_FILE="$fx_dir/aion-0.3.0-aarch64-apple-darwin.tar.gz" \
-        sh "$dist_dir/install.sh" >/dev/null 2>&1; then
+        sh "$dist_dir/install.sh" >/dev/null 2>"$err_log"; then
         fail "expected bad archive ($label) to be rejected"
     fi
     assert_prior_intact "bad archive ($label)"
@@ -698,7 +699,33 @@ BAD_SYM="$TMP_ROOT/stage-symlink"
 mkdir -p "$BAD_SYM"
 ln -s /bin/echo "$BAD_SYM/aion"
 make_bad_release "symlink" "$BAD_SYM" "aion"
-pass "extra file, non-executable, wrong-version, and symlink staged archives rejected with prior install intact"
+
+BAD_EXTRACTED_ERR="$TMP_ROOT/stage-extracted-err"
+mkdir -p "$BAD_EXTRACTED_ERR"
+cat > "$BAD_EXTRACTED_ERR/aion" <<'EOF'
+#!/bin/sh
+printf 'dyld: simulated launch error\n' >&2
+exit 1
+EOF
+chmod 0755 "$BAD_EXTRACTED_ERR/aion"
+make_bad_release "extracted-stderr" "$BAD_EXTRACTED_ERR" "aion"
+grep -q "dyld: simulated launch error" "$TMP_ROOT/bad-extracted-stderr.stderr" || \
+    fail "install.sh did not surface extracted binary --version stderr"
+
+BAD_STAGED_ERR="$TMP_ROOT/stage-staged-err"
+mkdir -p "$BAD_STAGED_ERR"
+cat > "$BAD_STAGED_ERR/aion" <<'EOF'
+#!/bin/sh
+case "$0" in
+    */extract/aion) printf 'aion 0.3.0\n'; exit 0 ;;
+    *) printf 'staged: simulated exec error\n' >&2; exit 1 ;;
+esac
+EOF
+chmod 0755 "$BAD_STAGED_ERR/aion"
+make_bad_release "staged-stderr" "$BAD_STAGED_ERR" "aion"
+grep -q "staged: simulated exec error" "$TMP_ROOT/bad-staged-stderr.stderr" || \
+    fail "install.sh did not surface staged binary --version stderr"
+pass "extra file, non-executable, wrong-version, symlink, and failing --version (with stderr) archives rejected with prior install intact"
 
 # 8e. SIGTERM cleans temp dir and exits non-zero.
 READY_FLAG="$TMP_ROOT/curl-ready"
@@ -760,9 +787,45 @@ PATH="$BREW_MOCK_DIR:$SHIMS:$PATH" \
 grep -q '^tap aion-local-ci/verify-' "$BREW_LOG" || fail "test-brew-tap.sh did not call brew tap"
 grep -q '^install --formula aion-local-ci/verify-' "$BREW_LOG" || fail "test-brew-tap.sh did not call brew install"
 grep -q '^test aion-local-ci/verify-' "$BREW_LOG" || fail "test-brew-tap.sh did not call brew test"
-grep -q '^uninstall --formula aion-local-ci/verify-' "$BREW_LOG" || fail "test-brew-tap.sh did not uninstall on cleanup"
+grep -q '^uninstall --formula --ignore-dependencies aion-local-ci/verify-' "$BREW_LOG" || fail "test-brew-tap.sh did not uninstall on cleanup"
 grep -q '^untap aion-local-ci/verify-' "$BREW_LOG" || fail "test-brew-tap.sh did not untap on cleanup"
 [ ! -e "$BREW_PREFIX/bin/aion" ] || fail "mock brew uninstall did not remove linked binary"
+
+# Verify partial/failing brew install still runs uninstall and untap during cleanup.
+BREW_PARTIAL_DIR="$TMP_ROOT/brew-partial-mock"
+BREW_PARTIAL_LOG="$TMP_ROOT/brew-partial.log"
+mkdir -p "$BREW_PARTIAL_DIR"
+cat > "$BREW_PARTIAL_DIR/brew" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$BREW_PARTIAL_LOG"
+case "\$1" in
+    list) exit 1 ;;
+    tap) exit 0 ;;
+    install)
+        printf '#!/bin/sh\n' > "$BREW_PREFIX/bin/aion"
+        chmod 0755 "$BREW_PREFIX/bin/aion"
+        exit 1
+        ;;
+    uninstall) rm -f "$BREW_PREFIX/bin/aion"; exit 0 ;;
+    untap) exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod 0755 "$BREW_PARTIAL_DIR/brew"
+: > "$BREW_PARTIAL_LOG"
+if PATH="$BREW_PARTIAL_DIR:$SHIMS:$PATH" MOCK_OS="Darwin" MOCK_ARCH="arm64" \
+    sh "$TAP_TEST_SH" \
+    --formula "$DIST_V1/Formula/aion.rb" \
+    --archive-dir "$FX_V1" \
+    --checksums "$FX_V1/SHA256SUMS" \
+    --version "0.1.0" >/dev/null 2>&1; then
+    fail "test-brew-tap.sh succeeded despite failing brew install"
+fi
+grep -q '^uninstall --formula --ignore-dependencies aion-local-ci/verify-' "$BREW_PARTIAL_LOG" || \
+    fail "test-brew-tap.sh did not uninstall after partial brew install failure"
+grep -q '^untap aion-local-ci/verify-' "$BREW_PARTIAL_LOG" || \
+    fail "test-brew-tap.sh did not untap after partial brew install failure"
+[ ! -e "$BREW_PREFIX/bin/aion" ] || fail "partial brew install left linked binary behind"
 
 # Verify test-brew-tap.sh refuses corrupted candidate archives and existing Homebrew installs.
 CORRUPT_FX="$TMP_ROOT/corrupt-fx"

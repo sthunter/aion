@@ -167,6 +167,12 @@ require_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
 }
 
+format_stderr() {
+    if [ -s "$1" ]; then
+        tr '\r\n' '  ' < "$1" | sed 's/  */ /g; s/^ //; s/ $//'
+    fi
+}
+
 strip_trailing_slashes() {
     sts_path="$1"
     while [ "$sts_path" != "/" ] && [ "${sts_path%/}" != "$sts_path" ]; do
@@ -331,6 +337,7 @@ main() {
     require_cmd tar
     require_cmd mktemp
     require_cmd awk
+    require_cmd sed
     require_cmd wc
     require_cmd tr
     require_cmd cp
@@ -428,6 +435,10 @@ main() {
 
     # Test the extracted binary before creating ~/.local/bin or touching any prior install.
     if ! extracted_ver=$("$extracted_bin" --version </dev/null 2>"$ver_err"); then
+        ver_diag=$(format_stderr "$ver_err")
+        if [ -n "$ver_diag" ]; then
+            die "extracted binary failed to run '--version': $ver_diag"
+        fi
         die "extracted binary failed to run '--version'"
     fi
     expected_ver_out="aion $VERSION"
@@ -447,6 +458,10 @@ main() {
     chmod 0755 "$STAGED_BIN" || die "failed to mark staged binary executable"
 
     if ! staged_ver=$("$STAGED_BIN" --version </dev/null 2>"$ver_err"); then
+        ver_diag=$(format_stderr "$ver_err")
+        if [ -n "$ver_diag" ]; then
+            die "staged binary failed to run '--version' from $install_dir: $ver_diag"
+        fi
         die "staged binary failed to run '--version' from $install_dir"
     fi
     [ "$staged_ver" = "$expected_ver_out" ] || \
