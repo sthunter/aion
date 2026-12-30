@@ -200,3 +200,135 @@ or troubleshooting):
 - OP-5 minor display notes: cursor flicker over filename/swing in some
   terminals, and truncated `Playing last valid pattern` text at 80 and 132
   columns.
+
+## Releasing
+
+The repository never publishes a GitHub Release or edits the Homebrew tap from
+automation. `.github/workflows/release-prepare.yml` (`Prepare macOS Release
+Artifacts`) runs with `permissions: contents: read` and produces a review-only
+bundle (`aion-release-bundle`). Only the release operator publishes assets or
+updates `sthunter/homebrew-tap`.
+
+### Operator checklist
+
+1. **Confirm version and green checks on `main`.**
+   Verify `[workspace.package].version` in `Cargo.toml` matches the intended
+   release version `X.Y.Z` (tag `vX.Y.Z`), and confirm tests pass:
+
+   ```sh
+   sh scripts/test-package.sh
+   sh scripts/test-installers.sh
+   sh scripts/test-guides.sh
+   ```
+
+2. **Build and validate both native macOS archives.**
+   Trigger `.github/workflows/release-prepare.yml` by pushing tag `vX.Y.Z` or
+   running `workflow_dispatch` (optional inputs: `version` matching
+   `Cargo.toml`, and `require_gatekeeper` for Developer ID signed/notarized
+   builds).
+   - The `package` matrix builds natively on `macos-15`
+     (`aarch64-apple-darwin`) and `macos-15-intel` (`x86_64-apple-darwin`) via
+     `sh scripts/package.sh --target "$TARGET" --out dist --version "$VERSION"`
+     (plus `--require-gatekeeper` when enabled), then runs
+     `sh scripts/test-package.sh`.
+   - `scripts/package.sh` rejects cross-compilation (`--target` must match the
+     host). To package locally on a native Mac, run it directly (add
+     `--skip-build` to reuse `target/release/aion`).
+   - Review `aion-<version>-<target>.metadata.txt` for both architectures:
+     confirm `binary_version_output=aion <version>`, `codesign_verify=ok`,
+     expected `linked_libraries` (system libraries only), `binary_min_macos`,
+     and `gatekeeper_status`.
+
+3. **Review the assembled checksums, installer, and tap formula.**
+   The `assemble` job merges both `.sha256` files into `SHA256SUMS`, runs
+   `sha256sum -c SHA256SUMS`, and generates matching installers:
+
+   ```sh
+   sh scripts/generate-installers.sh --version "$VERSION" --checksums SHA256SUMS --out .
+   ```
+
+   Then `verify-brew` runs `scripts/test-installers.sh` and
+   `scripts/test-brew-tap.sh` on both `macos-15` and `macos-15-intel` against
+   the candidate bundle:
+
+   ```sh
+   sh scripts/test-brew-tap.sh \
+     --formula release-staging/Formula/aion.rb \
+     --archive-dir release-staging \
+     --checksums release-staging/SHA256SUMS \
+     --version "$VERSION"
+   ```
+
+   Download the `aion-release-bundle` artifact once all jobs are green.
+
+4. **Spot-check agreement before publishing.**
+   From the unpacked `aion-release-bundle` directory:
+
+   ```sh
+   shasum -a 256 -c SHA256SUMS
+   sh scripts/package.sh --verify-only --version "$VERSION" \
+     --archive "aion-${VERSION}-<target>.tar.gz" \
+     --checksum-file "aion-${VERSION}-<target>.tar.gz.sha256"
+   ```
+
+   Confirm both `install.sh` and `Formula/aion.rb` embed the exact `v<version>`
+   release URLs and the two SHA-256 digests listed in `SHA256SUMS`.
+
+5. **Publish the GitHub Release (`sthunter/aion`).**
+   Create or publish release tag `vX.Y.Z` with musician-facing release notes
+   (what changed and the SuperCollider `3.14.1` baseline note). Upload these
+   exact assets from `aion-release-bundle`:
+   - `aion-<version>-aarch64-apple-darwin.tar.gz`
+   - `aion-<version>-aarch64-apple-darwin.tar.gz.sha256`
+   - `aion-<version>-x86_64-apple-darwin.tar.gz`
+   - `aion-<version>-x86_64-apple-darwin.tar.gz.sha256`
+   - `SHA256SUMS`
+   - `install.sh`
+
+   Keep `.metadata.txt` for review records; do not upload `Formula/aion.rb` as a
+   release installer asset (it belongs in `sthunter/homebrew-tap`).
+
+6. **Update the Homebrew tap (`sthunter/homebrew-tap`).**
+   After the GitHub Release assets are publicly downloadable, copy the reviewed
+   `Formula/aion.rb` from `aion-release-bundle` into `sthunter/homebrew-tap` at
+   `Formula/aion.rb`. Confirm its `version`, both `url` lines, and both
+   `sha256` lines match the published `SHA256SUMS`, commit, and push.
+
+7. **Check both public install commands.**
+   On a clean test environment (Apple Silicon and Intel if available):
+   - Test the `curl` command from [README.md](../README.md#install) (and the
+     inspect-then-run form), then run `aion --version` and confirm it prints
+     `aion <version>`.
+   - Test Homebrew:
+
+     ```sh
+     brew update
+     brew install sthunter/tap/aion
+     brew test sthunter/tap/aion
+     aion --version
+     ```
+
+     (Use `brew upgrade sthunter/tap/aion` when updating an existing install.)
+   - Once the first release and tap are live, remove the "not live yet" notice
+     from [README.md](../README.md#install).
+
+### Recovering from a bad release
+
+- **Never replace published release archives or move an existing tag** to
+  different bytes. Homebrew caches and `SHA256SUMS` consumers expect published
+  tags and digests to be immutable.
+- **Stop new installs if needed:** mark the bad GitHub Release as prerelease
+  (or draft/delete it if downloads must halt immediately), and revert
+  `Formula/aion.rb` in `sthunter/homebrew-tap` to the previous known-good
+  commit so `brew install sthunter/tap/aion` points back to the working
+  release.
+- **Ship the fix under a new patch version:** bump `[workspace.package].version`
+  in `Cargo.toml` (for example, `0.1.0` -> `0.1.1`), cut a new tag (`v0.1.1`),
+  run `release-prepare.yml` to completion, publish the new release with its
+  matching `SHA256SUMS` and `install.sh`, and update `sthunter/homebrew-tap`.
+- **Guide affected users:** `curl` users can reinstall a previous known-good
+  release from its versioned asset URL
+  (`https://github.com/sthunter/aion/releases/download/v<prev>/install.sh`), and
+  Homebrew users receive the reverted or patched formula after
+  `brew update && brew upgrade sthunter/tap/aion`. Sound libraries and
+  `~/.config/aion/` are never touched.

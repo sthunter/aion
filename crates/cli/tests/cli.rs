@@ -77,17 +77,23 @@ fn usage_errors() {
 fn help_says_how_programs_should_play() {
     let text = stdout(&aion(&["--help"]));
     assert!(text.contains("aion check --json"), "{text}");
+    assert!(text.contains("sends no MIDI"), "{text}");
+    assert!(!text.to_lowercase().contains("coding agent"), "{text}");
 
     let text = stdout(&aion(&["play", "--help"]));
+    assert!(!text.to_lowercase().contains("coding agent"), "{text}");
     for part in [
         "Space pauses it",
         "Ctrl-C stops",
         "--plain",
+        "Scripting and safe checks:",
         "aion check --json",
         "AION_SILENT=1 aion play patterns/first.js --sound kick --once --json",
         "until they are stopped",
-        "MIDI\n  notes, clock and start and stop are still sent",
-        "no permission to trigger external hardware",
+        "AION_SILENT=1 only mutes the audio after the limiter.",
+        "MIDI notes, clock, start, continue and stop are still sent.",
+        "aion export <file.js> --pattern",
+        "no permission to trigger external\n  hardware.",
     ] {
         assert!(text.contains(part), "{part:?} is not in {text}");
     }
