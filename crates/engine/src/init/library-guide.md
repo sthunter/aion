@@ -410,7 +410,12 @@ export default pattern({ bpm: 128, bars: 2, swing: 56, seed: 1 }, [
 
 ## Exploring a sound
 
-Generate a batch from ranges, let the user choose, then narrow the ranges.
+Start by asking what the user wants the sound to feel like and where it sits in
+the track. Generate a batch from ranges, let the user listen and choose, then
+narrow the ranges. When you ask for feedback, name what changed and ask two or
+three concrete listening questions (for example, whether the attack hits hard
+enough, whether the tail feels too long, or which variants stand out). Do not
+narrow a batch or call a sound finished until the user has heard it.
 
 Start wide. Pick random values with `rng`, so that the batch is the same each
 time it is read. Spread frequencies and times with `spread`, which gives low
@@ -451,3 +456,20 @@ export const kicksNarrow = Array.from({ length: 8 }, () =>
 ```
 
 Once one is right, copy its values into a named sound.
+
+## Updating this guide
+
+Aion never rewrites an existing library when you update the CLI. To pull in
+updated instructions, command docs, or starter rules while keeping your own
+notes and settings:
+
+1. Create a fresh temporary library with the `init` command in a disposable
+   folder outside this library (for example `/tmp/aion-fresh`).
+2. Compare this library's `AGENTS.md` against the fresh copy with `diff -u`
+   (for example `diff -u AGENTS.md /tmp/aion-fresh/AGENTS.md`).
+3. Merge in the updated command, API, or engine contract sections you want,
+   keeping any local conventions, sound notes, or workflow rules you added.
+4. If you also compare starter files in `engines/` or `patterns/`, leave your
+   own sounds, patterns, and `aion.json` version pins (`sc_version`) and device
+   settings untouched.
+5. Run `aion check` from this library root, then delete the temporary folder.
