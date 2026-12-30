@@ -35,8 +35,8 @@ use monitor::live::{Desk, Monitor};
 use monitor::theme::Theme;
 use presentation::{Presentation, Terminal, Wanted};
 
-const AGENT_HELP: &str = "Programs and coding agents: start with `aion check --json`, which opens no \
-audio device. `aion play --help` says how to play safely.";
+const SCRIPTING_HELP: &str = "Scripting: start with `aion check --json`, which opens no \
+audio device and sends no MIDI. `aion play --help` covers output modes and safe playback.";
 
 const PLAY_HELP: &str = "\
 Output:
@@ -54,20 +54,21 @@ Output:
   gives it the keys. A line log reads no input and has no terminal control
   codes. Ctrl-C stops playing.
 
-For programs and coding agents:
-  Start with `aion check --json`. To hear nothing and audition one sound, which
-  ends by itself:
+Scripting and safe checks:
+  Start with `aion check --json`, which opens no audio device and sends no MIDI.
+  To audition one sound silently and exit when it finishes:
     AION_SILENT=1 aion play patterns/first.js --sound kick --once --json
   A pattern loop, and a sound without --once, play until they are stopped.
 
-  AION_SILENT only mutes the audio. The audio device is still opened, and MIDI
-  notes, clock and start and stop are still sent. To check a pattern without
-  any device, use `aion check` or `aion export <file.js> --pattern`. --json is
-  no permission to trigger external hardware.";
+  AION_SILENT=1 only mutes the audio after the limiter. The audio device is
+  still opened, and MIDI notes, clock, start, continue and stop are still sent.
+  To check a pattern without any device, use `aion check` or
+  `aion export <file.js> --pattern`. --json is no permission to trigger external
+  hardware.";
 
 /// Make Digitakt samples and patterns from JavaScript, with SuperCollider.
 #[derive(Parser)]
-#[command(name = "aion", version, after_help = AGENT_HELP)]
+#[command(name = "aion", version, after_help = SCRIPTING_HELP)]
 struct Cli {
     /// Print results and errors as JSON.
     #[arg(long, global = true)]
