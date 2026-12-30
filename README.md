@@ -68,24 +68,30 @@ the shell's own output, and follows it:
 
 ```text
 relay.js    126 BPM    swing 54%    bar 1/4    loop 3
-                    ^
-01 kick   ■··· ■··· ■··· ■···
-02 snare  ···· ■··· ···· ■···
+                              ▾
+01 kick   • · · ·   • · · ·   • · · ·   • · · ·
+02 snare  · · · ·   • · · ·   · · · ·   • · · ·
 Mix       ⣿⣷⣦⡀⣸⣷⣦⣄⣿⣷⣦⡀⣸⣷⣦⣄⣿⣷⣦⡀   2 s
 Playing   Space pause    Ctrl-C stop
 ```
 
+Each group of four steps is a beat. A bold `•` marks a hit, a dim `·` a rest,
+and `─` a continued note. The ASCII equivalents are `x`, `.` and `-`. The gaps
+shrink in narrow panes so the whole bar stays visible.
+
 | Key | What it does |
 | --- | --- |
-| Space | Pause, and go on from the same step |
+| Space | Pause, then resume on the next step |
 | Ctrl-C | Stop |
 | Ctrl-Z | Suspend `aion`, as with any program; `fg` brings it back |
 
-Keys work without Enter, and only while `aion` runs in the foreground. Aion sends
-what it plays a little ahead, so a pause begins a fraction of a second later, at
-the next step that nothing was sent for. Until then it says `Pausing`, and then
-`Paused`. You can save while it is paused: new parameters are heard when it goes
-on, and new steps then start at bar 1.
+Keys work without Enter while `aion` runs in the foreground. Aion schedules
+sounds a little ahead. During `Pausing`, the marker follows any steps already
+scheduled. At `Paused`, it stays on the last step reached, even if it was a
+rest. Press Space again and the marker advances when the next step plays.
+
+If you save during a pause, new parameters take effect on resume. Changing
+the steps shows the new grid without a marker until playback starts at bar 1.
 
 Ctrl-Z stops `aion` but not what is sounding. A synth voice or MIDI note that is
 held at that moment goes on until `fg`, and a MIDI device gets no Stop. To avoid
@@ -93,7 +99,7 @@ that, press Space first, and Ctrl-Z once it says `Paused`. With a positive
 `midi_offset_ms`, wait that much longer, as MIDI notes and Stop are sent later by
 that.
 
-The caret and the state show where Aion's own clock is, and that is also what
+The marker above the grid (`▾`, or `v` in ASCII) follows Aion's clock. That is what
 Space acts on. What you hear comes later, by the delay of the output. That is
 little for built-in speakers, but AirPlay or Bluetooth can go on sounding for a
 moment after it says `Paused`, and be as late when it goes on. Aion does not know
@@ -137,9 +143,10 @@ at the right says. A batch and `--once` print the line log and have no strip.
 - Each cell holds two columns of 50 ms, the left one first. A column is the RMS
   level of the louder channel in that time, which is no peak. Shorter details
   than that, and single cycles of a wave, cannot be seen.
-- The heights are fixed: one dot from -60 dBFS, two from -45, three from -30 and
-  four from -15. Anything below -60 dBFS is blank, and so is a time for which
-  there is no measurement.
+- `Mix` shows one, two, three or four dots from -60, -26, -17 and -10 dBFS.
+  These steps make changes in a busy mix easier to see. A single sound uses
+  -60, -45, -30 and -15 dBFS so you can follow its decay. Both leave silence,
+  levels below -60 dBFS and missing measurements blank.
 - It is measured inside Aion, after the limiter and before `AION_SILENT` mutes
   the output. So it also moves when nothing is heard, and then the line below it
   says `Muted`. It knows nothing of a Digitakt or other MIDI device, of the
@@ -172,7 +179,7 @@ palette:
 
 | Role | What it colors |
 | --- | --- |
-| `playhead` | The caret and the current step of each track |
+| `playhead` | The marker and the current step of each track |
 | `visualizer` | The level strip |
 | `error` | Failures and clipping |
 | `success` | A save that was loaded |

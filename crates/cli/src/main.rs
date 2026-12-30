@@ -41,7 +41,7 @@ audio device. `aion play --help` says how to play safely.";
 const PLAY_HELP: &str = "\
 Output:
   In a terminal, a pattern shows as a small grid that follows what plays, with
-  errors above it. Space pauses it and goes on from the same step. The grid
+  errors above it. Space pauses it and resumes on the next step. The grid
   shows Aion's own clock, and an output with a delay is heard later. Below it,
   `Mix` shows how loud Aion's own sounds were in the last two seconds. With
   --sound, a single sound shows how loud it was from its start on, and reads no

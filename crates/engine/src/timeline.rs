@@ -68,6 +68,9 @@ pub struct Moment {
     /// The bar that is heard, and its step from 0. `None` before the first one.
     /// While paused, and until playing goes on, the step that comes next.
     pub heard: Option<(Bar, u32)>,
+    /// The position is the resume target, not a step that has started yet.
+    /// This stays true through the scheduling lead time on resume.
+    pub is_held: bool,
     pub phase: Phase,
     /// Whether a pause is what was asked for last. If not while paused, the
     /// player is about to go on.
@@ -131,6 +134,9 @@ struct State {
     /// The bar that is heard and those that were sent since, which is never
     /// more than what fits into the time that things are sent ahead.
     bars: VecDeque<Bar>,
+    /// Once releases have been sent, the clock must not advance the display
+    /// beyond the last step, even if the monitor wakes before the player.
+    last_before_pause: Option<u64>,
     /// Shown instead of what the bars say.
     held: Option<Held>,
     is_pause_wanted: bool,
@@ -175,11 +181,17 @@ impl Timeline {
         self.state().is_pause_wanted
     }
 
+    /// The pause is committed, but the last scheduled steps can still play.
+    pub(crate) fn pause_after(&self, last: u64) {
+        self.state().last_before_pause = Some(last);
+    }
+
     /// Says that the player has paused, and with which step of which bar it goes
     /// on. When that bar starts does not matter yet.
     pub fn hold(&self, bar: Bar, step: u32) {
         let mut state = self.state();
         state.bars.clear();
+        state.last_before_pause = None;
         state.held = Some(Held {
             bar,
             step,
@@ -233,8 +245,12 @@ impl Timeline {
     /// What there is to show at `now`.
     pub fn look(&self, now: u64) -> Moment {
         let state = self.state();
-        let is_late = between(state.vouched, now) > LOOKAHEAD;
-        let now = if is_late { state.vouched } else { now };
+        let is_late = state.last_before_pause.is_none() && between(state.vouched, now) > LOOKAHEAD;
+        let now = match state.last_before_pause {
+            Some(last) if is_past(last, now) => last,
+            _ if is_late => state.vouched,
+            _ => now,
+        };
         let current = state.bars.iter().rposition(|bar| is_past(bar.at, now));
         let ahead = state.bars.get(current.map_or(0, |index| index + 1));
         let held = state.held.as_ref();
@@ -262,10 +278,16 @@ impl Timeline {
             .is_some_and(|(shown, last)| shown.revision != last.revision);
         Moment {
             phase,
+            is_held: held.is_some(),
             pause_wanted: state.is_pause_wanted,
             pending: state.is_waiting || is_replaced,
             failure: state.failure.clone(),
-            next: next.filter(|_| !is_late),
+            next: next.filter(|&time| {
+                !is_late
+                    && state
+                        .last_before_pause
+                        .is_none_or(|last| is_past(time, last))
+            }),
             heard,
         }
     }
@@ -404,6 +426,35 @@ mod tests {
         transport.resume();
         assert_eq!(phase(5000), Phase::Paused);
         assert!(!timeline.look(at(5000)).pause_wanted);
+    }
+
+    #[test]
+    fn the_display_cannot_run_past_a_committed_pause() {
+        let timeline = Timeline::default();
+        let transport = Transport::new(timeline.clone());
+        let first = bar(0, 1, 0);
+        timeline.add(first.clone(), at(0));
+        transport.pause();
+        timeline.vouch(at(240));
+        timeline.pause_after(first.time_of(2));
+        // The last scheduled step still comes due.
+        assert_eq!(timeline.look(at(245)).next, Some(first.time_of(2)));
+        // Even if the monitor wakes before the player acknowledges the stop,
+        // it never paints step 3 and then jumps back to step 2.
+        for time in [250, 375, 400] {
+            let moment = timeline.look(at(time));
+            assert_eq!(moment.phase, Phase::Pausing);
+            assert!(!moment.is_held);
+            assert_eq!(moment.heard, Some((first.clone(), 2)));
+            assert_eq!(moment.next, None);
+        }
+        timeline.hold(first, 3);
+        assert!(timeline.look(at(500)).is_held);
+        transport.resume();
+        timeline.resume(bar(625, 1, 0), 3, at(900));
+        assert!(timeline.look(at(999)).is_held);
+        assert!(!timeline.look(at(1000)).is_held);
+        assert_eq!(heard(&timeline, 1126), (1, 0, 4));
     }
 
     #[test]

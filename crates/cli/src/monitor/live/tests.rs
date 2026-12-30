@@ -179,7 +179,7 @@ impl Screen {
     /// The column of the caret, if there is one.
     fn caret(&self) -> Option<usize> {
         let lines = self.text();
-        let caret = lines.iter().rfind(|line| line.trim() == "^")?;
+        let caret = lines.iter().rfind(|line| line.trim() == "v")?;
         Some(caret.len() - 1)
     }
 }
@@ -315,7 +315,7 @@ fn failure() -> Diagnostic {
 
 /// The column of the caret for a step from 0.
 fn column(step: usize) -> usize {
-    10 + step + step / 4
+    10 + 2 * step + 2 * (step / 4)
 }
 
 #[test]
@@ -431,7 +431,7 @@ fn a_parameter_shows_as_loaded_and_the_grid_goes_on() {
     fake.go(300.0);
     fake.screen.assert_shows("Reloaded");
     fake.screen.assert_hides("pending");
-    fake.screen.assert_shows("01 kick   x... x...");
+    fake.screen.assert_shows("01 kick   x . . .   x . . .");
     fake.go(1900.0);
     fake.screen.assert_shows("Reloaded");
     // Its end is a reason to draw, too.
@@ -442,7 +442,7 @@ fn a_parameter_shows_as_loaded_and_the_grid_goes_on() {
 #[test]
 fn a_new_pattern_is_pending_until_it_is_heard() {
     let [old, first, second] = ["x...", "xx..", "xxx."].map(|steps| slow(50.0, steps));
-    let row = |steps: &str| format!("01 kick   {steps} {steps}");
+    let row = |steps: &str| format!("01 kick   {steps}   {steps}");
     let mut fake = Fake::new(&old);
     fake.bar(&old, 0.0, (1, 1), 0);
     fake.go(0.0);
@@ -454,19 +454,19 @@ fn a_new_pattern_is_pending_until_it_is_heard() {
         fake.go(time);
         fake.screen.assert_shows("Reload pending");
         fake.screen.assert_hides("Reloaded");
-        fake.screen.assert_shows(&row("x..."));
+        fake.screen.assert_shows(&row("x . . ."));
     }
     fake.go(1900.0);
     fake.bar(&second, 2000.0, (1, 1), 1);
     // Sent, but not heard.
     fake.go(1999.0);
     fake.screen.assert_shows("Reload pending");
-    fake.screen.assert_shows(&row("x..."));
+    fake.screen.assert_shows(&row("x . . ."));
     assert_eq!(fake.screen.caret(), Some(column(15)));
     fake.run_until(2050.0);
     fake.screen.assert_hides("pending");
     fake.screen.assert_shows("Reloaded");
-    fake.screen.assert_shows(&row("xxx."));
+    fake.screen.assert_shows(&row("x x x ."));
 
     // Undone before it was sent.
     fake.timeline.wait(true);
@@ -477,7 +477,7 @@ fn a_new_pattern_is_pending_until_it_is_heard() {
     fake.hear(reload(Change::None));
     fake.go(2600.0);
     fake.screen.assert_hides("pending");
-    fake.screen.assert_shows(&row("xxx."));
+    fake.screen.assert_shows(&row("x x x ."));
 
     // Another save after the next pattern was sent has to wait for its turn.
     fake.timeline.wait(true);
@@ -486,19 +486,105 @@ fn a_new_pattern_is_pending_until_it_is_heard() {
     fake.go(3950.0);
     fake.timeline.wait(true);
     fake.go(3990.0);
-    fake.screen.assert_shows(&row("xxx."));
+    fake.screen.assert_shows(&row("x x x ."));
     fake.go(4040.0);
-    fake.screen.assert_shows(&row("xx.."));
+    fake.screen.assert_shows(&row("x x . ."));
     fake.screen.assert_shows("Reload pending");
     fake.go(5900.0);
     fake.bar(&old, 6000.0, (1, 1), 3);
     fake.go(6000.0);
     fake.screen.assert_hides("pending");
-    fake.screen.assert_shows(&row("x..."));
+    fake.screen.assert_shows(&row("x . . ."));
 }
 
 #[test]
-fn a_pause_shows_the_step_that_comes_next() {
+fn a_pause_holds_the_last_step_until_the_next_is_due() {
+    let pattern = slow(50.0, "x...");
+    let mut fake = Fake::new(&pattern);
+    fake.bar(&pattern, 0.0, (1, 1), 0);
+    fake.go(0.0);
+    let transport = Transport::new(fake.timeline.clone());
+    transport.pause();
+    fake.go(150.0);
+    fake.screen.assert_shows("Pausing");
+    assert_eq!(fake.screen.caret(), Some(column(1)));
+
+    // A slow terminal missed the last step, which was a rest.
+    let bar = Bar {
+        at: at(0.0),
+        cycle: 1,
+        bar: 1,
+        revision: 0,
+        pattern: Arc::new(pattern),
+    };
+    fake.timeline.hold(bar.clone(), 3);
+    fake.go(400.0);
+    assert_eq!(fake.screen.caret(), Some(column(2)));
+    fake.screen.assert_shows("Paused");
+    assert_eq!(fake.monitor.wait(fake.time()), POLL);
+    transport.resume();
+    fake.go(800.0);
+    fake.screen.assert_shows("Resuming");
+    assert_eq!(fake.screen.caret(), Some(column(2)));
+    fake.timeline.resume(
+        Bar {
+            at: at(525.0),
+            ..bar
+        },
+        3,
+        at(800.0),
+    );
+    fake.go(899.0);
+    assert_eq!(fake.screen.caret(), Some(column(2)));
+    fake.go(900.0);
+    fake.screen.assert_shows("Playing");
+    assert_eq!(fake.screen.caret(), Some(column(3)));
+}
+
+#[test]
+fn a_pause_at_a_bar_line_keeps_the_bar_that_ended() {
+    let pattern = groove();
+    for (cycle, bar, previous) in [(2, 3, "bar 2/4    loop 2"), (3, 1, "bar 4/4    loop 2")] {
+        let mut fake = Fake::new(&pattern);
+        Transport::new(fake.timeline.clone()).pause();
+        let next = Bar {
+            at: at(1000.0),
+            cycle,
+            bar,
+            revision: 0,
+            pattern: Arc::new(pattern.clone()),
+        };
+        fake.timeline.hold(next.clone(), 0);
+        fake.go(1000.0);
+        fake.screen.assert_shows(previous);
+        // The MIDI label in this pattern is one column longer.
+        assert_eq!(fake.screen.caret(), Some(column(15) + 1));
+        fake.screen.resize(Size {
+            width: 45,
+            height: 1,
+        });
+        fake.go(1200.0);
+        fake.screen.assert_shows("step 16");
+        fake.screen.resize(WIDE);
+        Transport::new(fake.timeline.clone()).resume();
+        let moved = Bar {
+            at: at(1500.0),
+            ..next
+        };
+        fake.timeline.resume(moved.clone(), 0, at(1400.0));
+        fake.timeline.add(moved, at(1400.0));
+        fake.go(1450.0);
+        fake.screen.assert_shows(previous);
+        assert_eq!(fake.screen.caret(), Some(column(15) + 1));
+        fake.go(1500.0);
+        fake.screen
+            .assert_shows(&format!("bar {bar}/4    loop {cycle}"));
+        assert_eq!(fake.screen.caret(), Some(column(0) + 1));
+    }
+}
+
+#[test]
+fn a_pause_keeps_the_last_step_and_a_new_grid_waits_for_its_first() {
     let [old, new] = ["x...", "xx.."].map(|steps| slow(50.0, steps));
     let bar = |pattern: &InspectedPattern, milliseconds: f64, revision: u64| Bar {
         at: at(milliseconds),
@@ -516,7 +602,7 @@ fn a_pause_shows_the_step_that_comes_next() {
     fake.timeline.hold(bar(&old, 0.0, 0), 3);
     fake.go(400.0);
     fake.screen.assert_shows("Paused");
-    assert_eq!(fake.screen.caret(), Some(column(3)));
+    assert_eq!(fake.screen.caret(), Some(column(2)));
     assert!(!fake.go(3000.0));
 
     // It was not heard, so it does not count as loaded.
@@ -526,14 +612,18 @@ fn a_pause_shows_the_step_that_comes_next() {
     fake.go(3100.0);
     fake.screen
         .assert_shows("Reload pending  starts at bar 1 on resume");
-    fake.screen.assert_shows("01 kick   xx.. xx..");
+    fake.screen.assert_shows("01 kick   x x . .   x x . .");
     fake.screen.assert_hides("Reloaded");
-    assert_eq!(fake.screen.caret(), Some(column(0)));
+    assert_eq!(fake.screen.caret(), None);
 
     transport.resume();
     fake.timeline.resume(bar(&new, 5000.0, 1), 0, at(4900.0));
     fake.bar(&new, 5000.0, (1, 1), 1);
+    fake.go(4950.0);
+    fake.screen.assert_shows("Resuming");
+    assert_eq!(fake.screen.caret(), None);
     fake.go(5001.0);
+    assert_eq!(fake.screen.caret(), Some(column(0)));
     fake.screen.assert_shows("Playing");
     fake.screen.assert_shows("Reloaded");
     fake.screen.assert_hides("pending");
@@ -585,7 +675,7 @@ fn stopping_while_paused_names_the_bar_that_was_played() {
         fake.timeline.resume(moved.clone(), 0, at(7900.0));
         fake.timeline.add(moved, at(7900.0));
         fake.go(7950.0);
-        fake.screen.assert_shows("Playing");
+        fake.screen.assert_shows("Resuming");
         fake.screen.assert_hides("Reloaded");
         assert_eq!(
             stopped(&mut fake, 7960.0),
@@ -597,6 +687,7 @@ fn stopping_while_paused_names_the_bar_that_was_played() {
     let mut fake = Fake::new(&old);
     fake.timeline.hold(bar(&old, 0.0, 1, 0), 0);
     fake.go(10.0);
+    assert_eq!(fake.screen.caret(), None);
     assert_eq!(stopped(&mut fake, 20.0), "stopped relay.js");
 }
 
@@ -633,7 +724,7 @@ fn a_failure_stays_until_the_recovery_and_is_printed_in_full_once() {
             text.last().unwrap(),
             "relay.js:18  Unknown step \"?\"  -  Playing last valid pattern"
         );
-        assert!(text.contains(&"01 kick   x... x... x... x...".to_owned()));
+        assert!(text.contains(&"01 kick   x . . .   x . . .   x . . .   x . . .".to_owned()));
     }
     // Something else is loaded, but this is as broken as before.
     fake.hear(reload(Change::Engine));
@@ -849,7 +940,9 @@ fn space_shows_within_50_ms_what_was_asked_for() {
             fake.screen
                 .assert_shows("Resuming  Space pause    Ctrl-C stop");
             let time = fake.time();
-            fake.timeline.resume(held.clone(), 3, time);
+            let mut resumed = held.clone();
+            resumed.at = aion_engine::osc::earlier(time, between(held.at, held.time_of(3)));
+            fake.timeline.resume(resumed, 3, time);
             see(&mut fake, "Playing   Space pause    Ctrl-C stop");
         }
     }
@@ -1203,11 +1296,12 @@ fn the_mix_moves_with_the_clock_and_a_pause_freezes_it() {
         time,
     );
     fake.go(fake.now + 40.0);
-    fake.screen.assert_shows("Playing");
+    fake.screen.assert_shows("Resuming");
     assert_eq!(fake.strip(), blank("Mix"));
-    fake.now += 60.0;
+    fake.now += 85.0;
     fake.level(0.5);
     fake.go(fake.now);
+    fake.screen.assert_shows("Playing");
     assert_eq!(fake.strip(), format!("{}#", &blank("Mix")[..29]));
 }
 

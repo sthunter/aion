@@ -12,11 +12,12 @@ use super::{Text, width};
 /// The cells of a strip.
 const CELLS: usize = COLUMNS / 2;
 
-/// Anything below this is blank, in dBFS.
-const FLOOR: f64 = -60.0;
-
-/// How many heights there are above it. Full scale is the top of the last one.
 const HEIGHTS: usize = 4;
+
+/// Minimum dBFS for each height. Give the mix more detail near the top
+/// and keep even steps for the decay of a single sound.
+const MIX: [f32; HEIGHTS] = [-60.0, -26.0, -17.0, -10.0];
+const SOUND: [f32; HEIGHTS] = [-60.0, -45.0, -30.0, -15.0];
 
 /// The dots of the left and the right column of a cell from [`BLANK`] on, for
 /// each height, from the bottom up.
@@ -42,17 +43,22 @@ pub fn row(label: &str, reading: &Reading, text: &Text) -> Option<String> {
     let label_width = (width(label) + 2).clamp(LABEL_WIDTH, room);
     let label = text.cut_to(label, label_width - 2);
     let padding = " ".repeat(label_width - width(&label));
+    let scale = if reading.sound.is_some() {
+        &SOUND
+    } else {
+        &MIX
+    };
     let strip = text.paint(
         Role::Visualizer,
-        &cells(&reading.levels, text.style.unicode),
+        &cells(&reading.levels, text.style.unicode, scale),
     );
     Some(format!("{label}{padding}{strip}{span}"))
 }
 
 /// [`CELLS`] cells for up to [`COLUMNS`] levels, from the left.
-fn cells(levels: &[Option<f32>], unicode: bool) -> String {
+fn cells(levels: &[Option<f32>], unicode: bool, scale: &[f32; HEIGHTS]) -> String {
     let cells = levels.chunks(2).map(|pair| {
-        let [left, right] = [0, 1].map(|at| pair.get(at).map_or(0, |level| height(*level)));
+        let [left, right] = [0, 1].map(|at| pair.get(at).map_or(0, |level| height(*level, scale)));
         if left + right == 0 {
             // Some fonts draw a Braille cell without dots as empty circles.
             ' '
@@ -67,13 +73,9 @@ fn cells(levels: &[Option<f32>], unicode: bool) -> String {
 }
 
 /// How many dots a level gets. No level looks like silence.
-fn height(level: Option<f32>) -> usize {
-    let above = decibels(level.unwrap_or(0.0).into()) - FLOOR;
-    if above.is_nan() || above < 0.0 {
-        return 0;
-    }
-    let part = above / -FLOOR * HEIGHTS as f64;
-    (part as usize + 1).min(HEIGHTS)
+fn height(level: Option<f32>, scale: &[f32; HEIGHTS]) -> usize {
+    let db = decibels(level.unwrap_or(0.0).into()) as f32;
+    scale.iter().filter(|&&threshold| db >= threshold).count()
 }
 
 #[cfg(test)]

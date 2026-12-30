@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use aion_engine::meter::Meter;
 use aion_engine::osc::between;
+use aion_engine::pattern::STEPS_PER_BAR;
 use aion_engine::play::{Change, Line, Start};
 use aion_engine::timeline::{Moment, Phase, Timeline, Transport};
 
@@ -61,8 +62,7 @@ pub struct Monitor {
     clipping: Clipping,
     /// Where the playhead was last.
     at: Option<At>,
-    /// The same, but only if that step was heard. While paused, the playhead is
-    /// at what comes next.
+    /// Last position for the stop summary, even if a paused save replaced the grid.
     heard: Option<At>,
     /// Whether something happened since the last frame.
     is_fresh: bool,
@@ -276,12 +276,12 @@ impl Monitor {
 
     /// Notes where the pattern is, and whether a new one was just heard.
     fn follow(&mut self, moment: &Moment, now: u64) {
-        let Some((bar, step)) = &moment.heard else {
+        self.at = position(moment);
+        let Some((bar, _)) = &moment.heard else {
             return;
         };
-        self.at = position(moment);
-        // While paused, and until playing goes on, this is what comes next.
-        if moment.phase == Phase::Paused || !between(now, bar.time_of(*step)).is_zero() {
+        // A paused save previews a new pattern that hasn't played yet.
+        if self.at.is_none() {
             return;
         }
         self.heard = self.at;
@@ -316,6 +316,7 @@ impl Monitor {
             pattern,
             at: self.at,
             state: match (moment.phase, moment.pause_wanted) {
+                (Phase::Playing, _) if moment.is_held => State::Resuming,
                 (Phase::Playing, _) => State::Playing,
                 (Phase::Pausing, _) => State::Pausing,
                 (Phase::Paused, true) => State::Paused,
@@ -390,12 +391,31 @@ impl Monitor {
     }
 }
 
+/// During a hold the transport points just past the last played step. Derive
+/// that step from the boundary even if a slow terminal missed the last frame.
 fn position(moment: &Moment) -> Option<At> {
-    moment.heard.as_ref().map(|(bar, step)| At {
+    let (bar, step) = moment.heard.as_ref()?;
+    let mut at = At {
         cycle: bar.cycle,
         bar: bar.bar,
         step: *step,
-    })
+    };
+    if !moment.is_held {
+        return Some(at);
+    }
+    if at.step > 0 {
+        at.step -= 1;
+    } else if at.bar > 1 {
+        at.bar -= 1;
+        at.step = STEPS_PER_BAR - 1;
+    } else if at.cycle > 1 {
+        at.cycle -= 1;
+        at.bar = bar.pattern.bars;
+        at.step = STEPS_PER_BAR - 1;
+    } else {
+        return None;
+    }
+    Some(at)
 }
 
 /// What is left at `now` of a time that began at `since`. Nothing if the clock

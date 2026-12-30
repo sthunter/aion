@@ -166,34 +166,40 @@ fn playing_at_80_by_24_and_48_by_12() {
     let groove = groove();
     let expected = "
 relay.js    126 BPM    swing 54%    bar 1/4    loop 3
-                     ^
-01 kick    ■··· ■··· ■··· ■···
-02 snare   ···· ■··· ···· ■···
-03 hat     ■·■· ··■■ ·■·· ·■■·
-04 bass    ■─── ···· ■─■· ····
-05 bass    ···· ···· ···■ ··■─
-06 MIDI 3  ■··· ···· ■··· ····
+                               ▾
+01 kick    • · · ·   • · · ·   • · · ·   • · · ·
+02 snare   · · · ·   • · · ·   · · · ·   • · · ·
+03 hat     • · • ·   · · • •   · • · ·   · • • ·
+04 bass    • ─ ─ ─   · · · ·   • ─ • ·   · · · ·
+05 bass    · · · ·   · · · ·   · · · •   · · • ─
+06 MIDI 3  • · · ·   · · · ·   • · · ·   · · · ·
 Playing   Space pause    Ctrl-C stop";
     assert_frame(&view(&groove), LARGE, *UNICODE, expected);
-    let small = expected.replace(
-        "relay.js    126 BPM    swing 54%    bar 1/4    loop 3",
-        "relay.js  126 BPM  swing 54%  bar 1/4  loop 3",
-    );
-    assert_frame(&view(&groove), SMALL, *UNICODE, &small);
+    let small = "
+relay.js  126 BPM  swing 54%  bar 1/4  loop 3
+                             ▾
+01 kick    • · · ·  • · · ·  • · · ·  • · · ·
+02 snare   · · · ·  • · · ·  · · · ·  • · · ·
+03 hat     • · • ·  · · • •  · • · ·  · • • ·
+04 bass    • ─ ─ ─  · · · ·  • ─ • ·  · · · ·
+05 bass    · · · ·  · · · ·  · · · •  · · • ─
+06 MIDI 3  • · · ·  · · · ·  • · · ·  · · · ·
+Playing   Space pause    Ctrl-C stop";
+    assert_frame(&view(&groove), SMALL, *UNICODE, small);
 }
 
 #[test]
-fn the_ascii_fallback_is_that_of_the_sketch() {
+fn ascii_uses_the_same_spacing() {
     let groove = groove();
     let expected = "
 relay.js    126 BPM    swing 54%    bar 1/4    loop 3
-                     ^
-01 kick    x... x... x... x...
-02 snare   .... x... .... x...
-03 hat     x.x. ..xx .x.. .xx.
-04 bass    x--- .... x-x. ....
-05 bass    .... .... ...x ..x-
-06 MIDI 3  x... .... x... ....
+                               v
+01 kick    x . . .   x . . .   x . . .   x . . .
+02 snare   . . . .   x . . .   . . . .   x . . .
+03 hat     x . x .   . . x x   . x . .   . x x .
+04 bass    x - - -   . . . .   x - x .   . . . .
+05 bass    . . . .   . . . .   . . . x   . . x -
+06 MIDI 3  x . . .   . . . .   x . . .   . . . .
 Playing   Space pause    Ctrl-C stop";
     assert_frame(&view(&groove), LARGE, *ASCII, expected);
 }
@@ -248,13 +254,13 @@ fn a_pending_reload() {
     };
     let expected = "
 relay.js  126 BPM  swing 54%  bar 1/4  loop 3
-                     ^
-01 kick    ■··· ■··· ■··· ■···
-02 snare   ···· ■··· ···· ■···
-03 hat     ■·■· ··■■ ·■·· ·■■·
-04 bass    ■─── ···· ■─■· ····
-05 bass    ···· ···· ···■ ··■─
-06 MIDI 3  ■··· ···· ■··· ····
+                             ▾
+01 kick    • · · ·  • · · ·  • · · ·  • · · ·
+02 snare   · · · ·  • · · ·  · · · ·  • · · ·
+03 hat     • · • ·  · · • •  · • · ·  · • • ·
+04 bass    • ─ ─ ─  · · · ·  • ─ • ·  · · · ·
+05 bass    · · · ·  · · · ·  · · · •  · · • ─
+06 MIDI 3  • · · ·  · · · ·  • · · ·  · · · ·
 Playing   Space pause    Ctrl-C stop
 Reload pending  starts at the next bar";
     assert_frame(&view, SMALL, *UNICODE, expected);
@@ -384,12 +390,12 @@ fn a_short_track_repeats_from_the_start_of_the_cycle() {
     assert_eq!(
         bar(1),
         [
-            "01 hat    x.x- ..xx .x-. .xx.",
-            "02 none   .... .... .... ...."
+            "01 hat    x . x -   . . x x   . x - .   . x x .",
+            "02 none   . . . .   . . . .   . . . .   . . . ."
         ]
     );
     // Step 16 of the cycle is the third written step.
-    assert_eq!(bar(2)[0], "01 hat    x-.. xx.x -..x x.x-");
+    assert_eq!(bar(2)[0], "01 hat    x - . .   x x . x   - . . x   x . x -");
 }
 
 #[test]
@@ -399,7 +405,7 @@ fn a_tie_does_not_carry_over_into_a_repetition() {
     let pattern = pattern(vec![synth("pad", "..x--")]);
     assert_eq!(
         frame(&view(&pattern), LARGE, *ASCII)[2],
-        "01 pad    ..x- -..x --.. x--."
+        "01 pad    . . x -   - . . x   - - . .   x - - ."
     );
 }
 
@@ -441,8 +447,8 @@ fn shrinking_bounds_the_rows_and_growing_brings_them_back() {
         *ASCII,
         "
 relay.js  126 BPM  swing 54%  bar 1/4  loop 3
-                    ^
-01 kick   x... x... x... x...
+                              v
+01 kick   x . . .   x . . .   x . . .   x . . .
 +11 more tracks
 Playing   Space pause    Ctrl-C stop
 relay.js:18  Unknown step \"?\"",
@@ -464,6 +470,36 @@ relay.js:18  Unknown step \"?\"",
         }
     }
     assert_eq!(frame(&view, LARGE, *ASCII), before);
+}
+
+#[test]
+fn the_caret_follows_each_step_as_the_gaps_shrink() {
+    let pattern = pattern(vec![synth("kick", "x-..")]);
+    let mut view = view(&pattern);
+    let color = style(true, &[("COLORTERM", "truecolor")]);
+    for (width, beat_gap) in [(48, 3), (47, 2), (45, 2), (44, 1), (33, 1)] {
+        let size = Size { width, height: 12 };
+        for step in 0..16 {
+            view.at.as_mut().unwrap().step = step;
+            let lines = frame(&view, size, color);
+            assert_fits(&lines, size);
+            let row = uncolored(&lines[2]);
+            let columns: Vec<_> = row
+                .chars()
+                .enumerate()
+                .filter_map(|(i, c)| matches!(c, '•' | '·' | '─').then_some(i))
+                .collect();
+            assert_eq!(columns.len(), 16);
+            assert_eq!(columns[4] - columns[3], beat_gap + 1);
+            assert_eq!(uncolored(&lines[1]).find('▾'), Some(columns[step as usize]));
+            let symbol = match step % 4 {
+                0 => "\x1b[1m•\x1b[22m",
+                1 => "─",
+                _ => "\x1b[2m·\x1b[22m",
+            };
+            assert!(lines[2].contains(&color.palette.paint(Role::Playhead, symbol)));
+        }
+    }
 }
 
 #[test]
@@ -489,11 +525,11 @@ fn long_and_wide_names_are_cut_between_cells() {
     assert!(lines[0].ends_with("…  bar 1/4"), "{}", lines[0]);
     // The grid stays in its columns whatever the names are made of. A wide
     // character that only half fits is left out whole.
-    assert_eq!(lines[2], "01 long_engine_namelong_e…  ■··· ■··· ■··· ■···");
-    assert_eq!(lines[3], "02 太鼓太鼓太鼓太鼓太鼓太…  ■··· ■··· ■··· ■···");
+    assert_eq!(lines[2], "01 long_engine_namelong_e…  •··· •··· •··· •···");
+    assert_eq!(lines[3], "02 太鼓太鼓太鼓太鼓太鼓太…  •··· •··· •··· •···");
     assert_eq!(
         lines[4],
-        "03 e\u{301}🥁                      ■··· ■··· ■··· ■···"
+        "03 e\u{301}🥁                      •··· •··· •··· •···"
     );
 }
 
@@ -615,9 +651,9 @@ fn colors_go_by_role_and_the_words_stay_without_them() {
         let colored = lines.join("\n");
         assert_eq!(uncolored(&colored), plain);
         // The caret and the column of each track.
-        let caret = paint(Role::Playhead, "^");
+        let caret = paint(Role::Playhead, "▾");
         assert!(lines[1].ends_with(&caret), "{:?}", lines[1]);
-        let playhead = caret.split('^').next().unwrap();
+        let playhead = caret.split('▾').next().unwrap();
         assert_eq!(colored.matches(playhead).count(), 1 + rows);
         // Only the label of a message, never the header or the state.
         for (role, label) in [
@@ -628,9 +664,15 @@ fn colors_go_by_role_and_the_words_stay_without_them() {
             let label = paint(role, label);
             assert!(lines.iter().any(|l| l.starts_with(&label)), "{colored:?}");
         }
+        let styled = plain
+            .lines()
+            .skip(2)
+            .take(rows)
+            .map(|row| row.matches(['•', '·']).count())
+            .sum::<usize>();
         assert_eq!(
             colored.matches('\x1b').count(),
-            2 * (1 + rows + 3),
+            2 * (1 + rows + 3 + styled),
             "{colored:?}"
         );
         // Braille is for the audio strip.
@@ -700,19 +742,19 @@ fn the_mix_is_a_strip_below_the_grid() {
     };
     let expected = "
 relay.js  126 BPM  swing 54%  bar 1/4  loop 3
-                     ^
-01 kick    ■··· ■··· ■··· ■···
-02 snare   ···· ■··· ···· ■···
-03 hat     ■·■· ··■■ ·■·· ·■■·
-04 bass    ■─── ···· ■─■· ····
-05 bass    ···· ···· ···■ ··■─
-06 MIDI 3  ■··· ···· ■··· ····
-Mix       ⣷⣦⡀  ⣷⣦⡀  ⣷⣦⡀  ⣷⣦⡀     2 s
+                             ▾
+01 kick    • · · ·  • · · ·  • · · ·  • · · ·
+02 snare   · · · ·  • · · ·  · · · ·  • · · ·
+03 hat     • · • ·  · · • •  · • · ·  · • • ·
+04 bass    • ─ ─ ─  · · · ·  • ─ • ·  · · · ·
+05 bass    · · · ·  · · · ·  · · · •  · · • ─
+06 MIDI 3  • · · ·  · · · ·  • · · ·  · · · ·
+Mix       ⣧⣄⡀  ⣧⣄⡀  ⣧⣄⡀  ⣧⣄⡀     2 s
 Playing   Muted    Space pause    Ctrl-C stop";
     assert_frame(&view, SMALL, *UNICODE, expected);
     let ascii = frame(&view, SMALL, *ASCII);
     assert_fits(&ascii, SMALL);
-    assert_eq!(ascii[8], "Mix       #*.  #*.  #*.  #*.     2 s");
+    assert_eq!(ascii[8], "Mix       #:.  #:.  #:.  #:.     2 s");
     // The same two seconds, however wide it is.
     let wide = Size {
         width: 300,

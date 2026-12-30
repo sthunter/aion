@@ -150,16 +150,18 @@ end by itself, except with `--once`. If it reports clipping, lower `amp`. It
 warns if an engine keeps sounding after its `gate` goes to 0.
 
 In a terminal, the play command shows a pattern as a small grid that follows it.
-There, Space pauses the pattern and goes on from the same step, and Ctrl-C stops
-it, both without Enter. What is saved during a pause is heard when it goes on, and
-new steps then start at bar 1. The grid shows Aion's own clock. The output has a
+Space pauses the pattern and Ctrl-C stops it, both without Enter. The marker
+stays on the last step reached. Press Space again to resume on the next step.
+If you change the steps during a pause, the new grid appears without a marker
+until it starts at bar 1. The grid shows Aion's own clock. The output has a
 delay that Aion does not know, which is long with AirPlay or Bluetooth, so the
 sound comes, pauses and goes on later than it is shown.
 
 The strip `Mix` below the grid shows how loud Aion's own sounds were together in
 the last two seconds. With `--sound`, a single sound leaves such a strip from its
 start on, until the next save plays it again. It is a coarse envelope for the eye:
-the RMS of the louder channel in each 50 ms, from -60 dBFS up in steps of 15 dB.
+the RMS of the louder channel in each 50 ms. The four heights start at -60,
+-26, -17 and -10 dBFS for the mix, and -60, -45, -30 and -15 for one sound.
 It is measured after the limiter and before muting, and has nothing of MIDI
 devices in it. Only a terminal shows it, never `--json`, a line log, a batch or
 `--once`. To measure a sound, export it and analyze the WAV.

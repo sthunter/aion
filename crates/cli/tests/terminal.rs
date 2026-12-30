@@ -32,7 +32,7 @@ export default pattern({ bpm: 60, bars: 2 }, [low.play("xxxx")])
 "#;
 
 /// Shown from the first step on.
-const CARET: &str = "^";
+const CARET: &str = "▾";
 
 const AION: &str = env!("CARGO_BIN_EXE_aion");
 
@@ -141,17 +141,44 @@ impl Shown {
                 Ok(count) => count,
             };
             rest.extend(&buffer[..count]);
-            // A character can come in two parts.
-            let whole = match std::str::from_utf8(&rest) {
-                Ok(text) => text.len(),
-                Err(e) => e.valid_up_to(),
-            };
-            let text: Vec<u8> = rest.drain(..whole).collect();
-            let text = String::from_utf8(text).unwrap();
-            self.text.lock().unwrap().push_str(&text);
+            append_output(&mut self.text.lock().unwrap(), &mut rest);
             self.more.notify_all();
         }
     }
+}
+
+// A character can span reads. A forced exit can also cut it off for good.
+// In that case keep the replacement character and the shell output after it.
+fn append_output(text: &mut String, rest: &mut Vec<u8>) {
+    let mut bytes = rest.as_slice();
+    while let Err(error) = std::str::from_utf8(bytes) {
+        let (valid, tail) = bytes.split_at(error.valid_up_to());
+        text.push_str(std::str::from_utf8(valid).unwrap());
+        let Some(len) = error.error_len() else {
+            rest.drain(..rest.len() - tail.len());
+            return;
+        };
+        text.push(char::REPLACEMENT_CHARACTER);
+        bytes = &tail[len..];
+    }
+    text.push_str(std::str::from_utf8(bytes).unwrap());
+    rest.clear();
+}
+
+#[test]
+fn a_split_or_interrupted_marker_does_not_hide_the_prompt() {
+    let mut text = String::new();
+    let mut bytes = "▾".as_bytes()[..2].to_vec();
+    append_output(&mut text, &mut bytes);
+    assert!(text.is_empty());
+    bytes.push("▾".as_bytes()[2]);
+    bytes.extend_from_slice(&"⣷".as_bytes()[..2]);
+    append_output(&mut text, &mut bytes);
+    assert_eq!(text, "▾");
+    bytes.extend_from_slice(b"ended 130\r\n$ ");
+    append_output(&mut text, &mut bytes);
+    assert_eq!(text, "▾�ended 130\r\n$ ");
+    assert!(bytes.is_empty());
 }
 
 struct Shell {

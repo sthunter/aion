@@ -27,10 +27,20 @@ fn known_levels_have_known_heights() {
         (40.0, 4),
     ];
     for (db, dots) in expected {
-        assert_eq!(height(level(db)), dots, "{db} dBFS");
+        assert_eq!(height(level(db), &SOUND), dots, "{db} dBFS");
     }
-    assert_eq!(height(None), 0);
-    assert_eq!(height(Some(f32::NAN)), 0);
+    assert_eq!(height(None, &SOUND), 0);
+    assert_eq!(height(Some(f32::NAN), &SOUND), 0);
+}
+
+#[test]
+fn the_mix_distinguishes_louder_levels() {
+    for (dots, db) in [(1, -60.0), (2, -26.0), (3, -17.0), (4, -10.0)] {
+        assert_eq!(height(level(db - 0.1), &MIX), dots - 1);
+        assert_eq!(height(level(db), &MIX), dots);
+    }
+    assert_eq!(height(None, &MIX), 0);
+    assert_eq!(height(Some(f32::NAN), &MIX), 0);
 }
 
 /// Dots are numbered 1, 2, 3 and 7 down the left column, and 4, 5, 6 and 8 down
@@ -51,7 +61,7 @@ fn the_left_column_comes_first_and_dots_fill_from_the_bottom() {
             } else {
                 dots(&numbers)
             };
-            let strip = cells(&[of(left), of(right)], true);
+            let strip = cells(&[of(left), of(right)], true, &SOUND);
             assert_eq!(strip.chars().next(), Some(expected), "{left} {right}");
             assert_eq!(width(&strip), CELLS);
         }
@@ -62,12 +72,12 @@ fn the_left_column_comes_first_and_dots_fill_from_the_bottom() {
 fn an_odd_number_of_columns_leaves_the_last_right_half_blank() {
     let loud = level(-3.0);
     for count in 0..=COLUMNS {
-        let strip = cells(&vec![loud; count], true);
+        let strip = cells(&vec![loud; count], true, &SOUND);
         let expected = "⣿".repeat(count / 2) + if count % 2 == 1 { "⡇" } else { "" };
         assert_eq!(strip.trim_end(), expected);
         assert_eq!(strip.chars().count(), CELLS);
         // Without Braille, a cell shows the louder half.
-        let strip = cells(&vec![loud; count], false);
+        let strip = cells(&vec![loud; count], false, &SOUND);
         assert_eq!(strip.trim_end(), "#".repeat(count.div_ceil(2)));
         assert_eq!(strip.chars().count(), CELLS);
     }
@@ -77,11 +87,11 @@ fn an_odd_number_of_columns_leaves_the_last_right_half_blank() {
 fn a_transient_is_one_column_and_shows_in_ascii_too() {
     let mut levels = vec![Some(0.0); 8];
     levels[3] = level(-5.0);
-    assert_eq!(cells(&levels, true).trim_end(), " ⢸");
-    assert_eq!(cells(&levels, false).trim_end(), " #");
+    assert_eq!(cells(&levels, true, &SOUND).trim_end(), " ⢸");
+    assert_eq!(cells(&levels, false, &SOUND).trim_end(), " #");
     let steps = [-70.0, -50.0, -40.0, -20.0, -10.0].map(level);
     let pairs: Vec<_> = steps.into_iter().flat_map(|db| [db, None]).collect();
-    assert_eq!(cells(&pairs, false).trim_end(), " .:*#");
+    assert_eq!(cells(&pairs, false, &SOUND).trim_end(), " .:*#");
 }
 
 /// The same time scale for both.
@@ -90,7 +100,7 @@ fn a_short_decay_and_a_longer_one_look_different() {
     let decay = |seconds: f64| {
         let columns = 0..COLUMNS;
         let levels = columns.map(|column| level(-6.0 - 60.0 * column as f64 * 0.05 / seconds));
-        cells(&levels.collect::<Vec<_>>(), true)
+        cells(&levels.collect::<Vec<_>>(), true, &SOUND)
     };
     assert_eq!(decay(0.3).trim_end(), "⣷⣦⣀");
     assert_eq!(decay(1.2).trim_end(), "⣿⣿⣶⣶⣶⣤⣤⣤⣀⣀⣀");

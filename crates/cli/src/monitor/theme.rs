@@ -189,6 +189,14 @@ impl Palette {
         }
     }
 
+    /// Hit, rest and tie. Reset only intensity so the playhead keeps its color.
+    pub fn steps(&self) -> [&'static str; 3] {
+        match self.depth {
+            Depth::None => ["•", "·", "─"],
+            _ => ["\x1b[1m•\x1b[22m", "\x1b[2m·\x1b[22m", "─"],
+        }
+    }
+
     /// `text` in the color of `role`, then in the terminal's own color again.
     /// Without colors it is `text` as it is.
     pub fn paint(&self, role: Role, text: &str) -> String {

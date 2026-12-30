@@ -26,8 +26,43 @@ use theme::{Palette, Role, Theme};
 const COMPACT_WIDTH: usize = 32;
 const COMPACT_HEIGHT: usize = 6;
 
-/// 16 steps and a space between each four of them.
-const GRID_WIDTH: usize = 19;
+/// The gaps before a step within a beat and before a new beat.
+#[derive(Clone, Copy)]
+struct Spacing {
+    step: &'static str,
+    beat: &'static str,
+}
+
+impl Spacing {
+    /// Keep track names intact as long as the tightest grid fits.
+    fn fit(room: usize) -> Self {
+        [
+            Self {
+                step: " ",
+                beat: "   ",
+            },
+            Self {
+                step: " ",
+                beat: "  ",
+            },
+        ]
+        .into_iter()
+        .find(|spacing| spacing.width() <= room)
+        .unwrap_or(Self {
+            step: "",
+            beat: " ",
+        })
+    }
+
+    fn column(self, step: usize) -> usize {
+        let beats = step / 4;
+        step + beats * self.beat.len() + (step - beats) * self.step.len()
+    }
+
+    fn width(self) -> usize {
+        self.column(STEPS_PER_BAR as usize - 1) + 1
+    }
+}
 
 /// The room for names of tracks, unless a longer one needs more.
 const NAME_WIDTH: usize = 5;
@@ -216,18 +251,18 @@ pub fn frame(view: &View, size: Size, style: Style) -> Vec<String> {
         .map(|track| width(&text.clean(&name(track))))
         .max();
     // A number, a space, the name, two spaces and the grid.
-    let name_width = longest
-        .unwrap_or(0)
-        .max(NAME_WIDTH)
-        .min(text.width.saturating_sub(digits + 3 + GRID_WIDTH));
+    let desired = longest.unwrap_or(0).max(NAME_WIDTH);
+    let available_width = text.width.saturating_sub(digits + 3);
+    let spacing = Spacing::fit(available_width.saturating_sub(desired));
+    let name_width = desired.min(available_width.saturating_sub(spacing.width()));
     let label_width = digits + 3 + name_width;
 
     let mut lines = vec![header(view, &text)];
     lines.push(match view.at {
         Some(at) => {
             let step = at.step.min(STEPS_PER_BAR - 1) as usize;
-            let column = label_width + step + step / 4;
-            let caret = text.paint(Role::Playhead, "^");
+            let column = label_width + spacing.column(step);
+            let caret = text.paint(Role::Playhead, if style.unicode { "▾" } else { "v" });
             format!("{}{caret}", " ".repeat(column))
         }
         None => String::new(),
@@ -238,7 +273,7 @@ pub fn frame(view: &View, size: Size, style: Style) -> Vec<String> {
         lines.push(format!(
             "{:0digits$} {name}{padding}  {}",
             index + 1,
-            grid(view, track, &text)
+            grid(view, track, &text, spacing)
         ));
     }
     let hidden = tracks.len() - shown;
@@ -306,9 +341,9 @@ fn name(track: &InspectedTrack) -> String {
 
 /// The 16 steps of the current bar. A track that is shorter than the cycle
 /// repeats from the start of the cycle, as it does when it plays.
-fn grid(view: &View, track: &InspectedTrack, text: &Text) -> String {
+fn grid(view: &View, track: &InspectedTrack, text: &Text, spacing: Spacing) -> String {
     let [attack, rest, held] = if text.style.unicode {
-        ["■", "·", "─"]
+        text.style.palette.steps()
     } else {
         ["x", ".", "-"]
     };
@@ -316,8 +351,12 @@ fn grid(view: &View, track: &InspectedTrack, text: &Text) -> String {
     let first = bar as usize * STEPS_PER_BAR as usize;
     let mut grid = String::new();
     for step in 0..STEPS_PER_BAR as usize {
-        if step > 0 && step % 4 == 0 {
-            grid.push(' ');
+        if step > 0 {
+            grid.push_str(if step % 4 == 0 {
+                spacing.beat
+            } else {
+                spacing.step
+            });
         }
         let written = (first + step).checked_rem(track.steps.len());
         let symbol = match written {
@@ -451,12 +490,11 @@ fn failure_line(failure: &Diagnostic, kept: &str, text: &Text) -> String {
 /// Everything in one line: the transport, the bar and the step, and whatever
 /// else there is room for.
 fn compact(view: &View, text: &Text) -> String {
-    let at = view.at.unwrap_or(At {
-        cycle: 1,
-        bar: 1,
-        step: 0,
-    });
-    let (bar, step, bars) = (at.bar, at.step + 1, view.pattern.bars);
+    let bar = view.at.map_or(1, |at| at.bar);
+    let step = view
+        .at
+        .map_or_else(|| "-".to_owned(), |at| (at.step + 1).to_string());
+    let bars = view.pattern.bars;
     let state = view.state.name();
     let muted = if view.muted { "muted" } else { "" };
     let failed = view.failure.is_some();

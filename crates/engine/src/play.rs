@@ -743,6 +743,10 @@ impl Player<'_> {
                     // nothing is lost if it is called off.
                     let wait = between(after(looked, self.lookahead), time);
                     if wait.is_zero() {
+                        if step > 0 {
+                            let (bar, last) = course.bar_of(step - 1);
+                            self.timeline.pause_after(bar.time_of(last));
+                        }
                         self.release_all(time);
                         if let Some(midi) = &mut self.midi {
                             // It does not run if it was only just to continue.
